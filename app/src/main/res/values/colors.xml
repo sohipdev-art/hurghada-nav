@@ -1,13 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_amoled">#000000</color>
-    <color name="surface_dark">#0F141B</color>
-    <color name="surface_card">#161E27</color>
-    <color name="accent_cyan">#00E5FF</color>
-    <color name="accent_amber">#FF9100</color>
-    <color name="accent_red">#FF3D57</color>
-    <color name="accent_green">#00E676</color>
-    <color name="accent_pothole">#FF2E88</color>
-    <color name="text_primary">#F4F7FA</color>
-    <color name="text_secondary">#8FA0B2</color>
+    <!-- Industrial Cockpit Night Palette (matte, sharp, zero neon soup) -->
+    <color name="bg_amoled">#0A0D10</color>
+    <color name="surface_dark">#13171C</color>
+    <color name="surface_card">#1B2027</color>
+    <color name="border_hairline">#2B333D</color>
+
+    <!-- Single-purpose driving accents -->
+    <color name="accent_cyan">#2B8CFF</color>
+    <color name="accent_amber">#F59E0B</color>
+    <color name="accent_red">#EF4444</color>
+    <color name="accent_green">#22C55E</color>
+    <color name="accent_pothole">#DC2626</color>
+
+    <color name="text_primary">#F4F6F8</color>
+    <color name="text_secondary">#8F9BA8</color>
+
+    <!-- High-Contrast Hurghada Daylight (Sun Mode) -->
+    <color name="day_bg">#E5E9EE</color>
+    <color name="day_surface">#FFFFFF</color>
+    <color name="day_card">#F1F4F7</color>
+    <color name="day_border">#BCC6D1</color>
+    <color name="day_text_primary">#0C1116</color>
+    <color name="day_text_secondary">#475569</color>
+    <color name="day_accent">#1D4ED8</color>
 </resources>

@@ -9,9 +9,18 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import androidx.core.content.res.ResourcesCompat
+import com.hurghadanav.app.R
 import com.hurghadanav.app.data.*
 import com.hurghadanav.app.util.GeoMath
+import com.hurghadanav.app.util.IndustrialPalette
 import kotlin.math.*
+
+sealed class MapFeatureHit {
+    data class Bump(val bump: SpeedBump) : MapFeatureHit()
+    data class Place(val place: SavedPlace) : MapFeatureHit()
+    data class Shortcut(val shortcut: CustomShortcut) : MapFeatureHit()
+}
 
 class HurghadaMapView @JvmOverloads constructor(
     context: Context,
@@ -24,8 +33,10 @@ class HurghadaMapView @JvmOverloads constructor(
     }
 
     var onMapLongPress: ((LatLon) -> Unit)? = null
+    var onMapFeatureTap: ((MapFeatureHit) -> Unit)? = null
     var onFollowChanged: ((Boolean) -> Unit)? = null
 
+    private var palette: IndustrialPalette = IndustrialPalette.NIGHT
     private var mapData: HurghadaMapData? = null
     private var segFrameStamp: IntArray = IntArray(0)
     private var frameCounter: Int = 0
@@ -42,6 +53,7 @@ class HurghadaMapView @JvmOverloads constructor(
     private var userLoc: LiveLocationState = LiveLocationState()
     private var compassBearingDeg: Float = -1f
     private var destination: LatLon? = null
+    private var extraWaypoints: List<LatLon> = emptyList()
 
     private var safeTopPx: Float = 150f
     private var safeBottomPx: Float = 260f
@@ -78,109 +90,115 @@ class HurghadaMapView @JvmOverloads constructor(
             invalidate()
         }
 
+    private val tfMedium: Typeface? = try { ResourcesCompat.getFont(context, R.font.ibm_plex_ar_medium) } catch (_: Exception) { null }
+    private val tfBold: Typeface? = try { ResourcesCompat.getFont(context, R.font.ibm_plex_ar_bold) } catch (_: Exception) { null }
+
     private fun effectiveBearing(): Float {
         return if (userLoc.speedKmh < 6f && compassBearingDeg >= 0f) compassBearingDeg else userLoc.bearing
     }
 
-    // Shift rider anchor lower on screen in heading-up follow mode for better forward visibility
     private fun pivotY(): Float {
-        return if (headingUp && followUser && userLoc.hasGpsFix) height * 0.63f else height * 0.50f
+        return if (headingUp && followUser && userLoc.hasGpsFix) height * 0.64f else height * 0.50f
     }
 
-    private val paintBg = Paint().apply { color = Color.BLACK; style = Paint.Style.FILL }
-    private val paintSeaFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#06182A"); style = Paint.Style.FILL }
-    private val paintSeaShore = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#18517D"); style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val paintBg = Paint().apply { style = Paint.Style.FILL }
+    private val paintSeaFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val paintSeaShore = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f }
 
-    private val paintRoadCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#182430"); strokeCap = Paint.Cap.ROUND }
-    private val paintPrimary = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5B84A8"); strokeCap = Paint.Cap.ROUND }
-    private val paintSecondary = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#476987"); strokeCap = Paint.Cap.ROUND }
-    private val paintTertiary = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38546B"); strokeCap = Paint.Cap.ROUND }
-    private val paintResidential = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A3F52"); strokeCap = Paint.Cap.ROUND }
-    private val paintService = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1F2F3D"); strokeCap = Paint.Cap.ROUND }
+    private val paintRoadCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val paintPrimaryEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val paintPrimary = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val paintSecondary = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val paintTertiary = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val paintResidential = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val paintService = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
 
     private val paintAvoided = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#CCFF3D57")
+        color = Color.parseColor("#D9EF4444")
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
     }
 
     private val paintOnewayChevron = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#77D8EEFF")
         style = Paint.Style.STROKE
         strokeWidth = 2.4f
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
 
-    private val paintRouteGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#4400E5FF")
+    private val paintRouteCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     private val paintRoute = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#00E5FF")
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     private val paintRouteCore = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#B3FFFFFF")
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
 
-    private val paintBumpRouteHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#55FF9100"); style = Paint.Style.FILL }
-    private val paintBumpFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF9100"); style = Paint.Style.FILL }
-    private val paintBumpPendingFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#66FF9100"); style = Paint.Style.FILL }
+    private val paintBumpRouteHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#55F59E0B"); style = Paint.Style.FILL }
+    private val paintBumpFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F59E0B"); style = Paint.Style.FILL }
+    private val paintBumpPendingFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#80F59E0B"); style = Paint.Style.FILL }
     private val paintBumpPendingRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFFFB74D")
+        color = Color.parseColor("#FFF59E0B")
         style = Paint.Style.STROKE
         strokeWidth = 3f
         pathEffect = DashPathEffect(floatArrayOf(6f, 5f), 0f)
     }
-    private val paintPotholeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#55FF2E88"); style = Paint.Style.FILL }
-    private val paintPotholeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF2E88"); style = Paint.Style.FILL }
-    private val paintBumpRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D1218"); style = Paint.Style.STROKE; strokeWidth = 3f }
-    private val paintBumpHump = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#11161C"); style = Paint.Style.FILL }
-    private val paintBumpDir = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFD180"); style = Paint.Style.FILL }
+    private val paintPotholeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#55DC2626"); style = Paint.Style.FILL }
+    private val paintPotholeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DC2626"); style = Paint.Style.FILL }
+    private val paintBumpRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0A0D10"); style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val paintBumpHump = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0A0D10"); style = Paint.Style.FILL }
+    private val paintBumpDir = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FDE68A"); style = Paint.Style.FILL }
     private val paintShortcutLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#AA00E676")
+        color = Color.parseColor("#CC22C55E")
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        pathEffect = DashPathEffect(floatArrayOf(12f, 9f), 0f)
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
 
-    private val paintPoiMajorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4FC3F7"); style = Paint.Style.FILL }
-    private val paintPoiMinorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#78909C"); style = Paint.Style.FILL }
-    private val paintPoiLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#B3E5FC"); textSize = 24f; textAlign = Paint.Align.CENTER }
-    private val paintPoiMinorLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#90A4AE"); textSize = 21f; textAlign = Paint.Align.CENTER }
-    private val paintDistrictLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#80DEEA"); textSize = 31f; textAlign = Paint.Align.CENTER; isFakeBoldText = true }
+    private val paintPoiFuel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F59E0B"); style = Paint.Style.FILL }
+    private val paintPoiHealth = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#16A34A"); style = Paint.Style.FILL }
+    private val paintPoiMosque = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D9488"); style = Paint.Style.FILL }
+    private val paintPoiMajor = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#3B82F6"); style = Paint.Style.FILL }
+    private val paintPoiMinor = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64748B"); style = Paint.Style.FILL }
+    private val paintPoiGlyphStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2.6f; strokeCap = Paint.Cap.SQUARE }
+
+    private val paintPoiLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 23f; textAlign = Paint.Align.CENTER; typeface = tfMedium }
+    private val paintPoiMinorLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 20f; textAlign = Paint.Align.CENTER; typeface = tfMedium }
+    private val paintDistrictLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 30f; textAlign = Paint.Align.CENTER; typeface = tfBold }
 
     private val paintLabelHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#D9000000")
         style = Paint.Style.STROKE
-        strokeWidth = 6f
+        strokeWidth = 6.5f
+        strokeJoin = Paint.Join.ROUND
         textAlign = Paint.Align.CENTER
     }
-    private val paintStreetLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DCE4EC"); textSize = 25f; textAlign = Paint.Align.CENTER }
+    private val paintStreetLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 24f; textAlign = Paint.Align.CENTER; typeface = tfBold }
 
-    private val paintSavedPin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#00E676"); style = Paint.Style.FILL }
-    private val paintDestPin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF3D57"); style = Paint.Style.FILL }
-    private val paintDestHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#44FF3D57"); style = Paint.Style.FILL }
-    private val paintSavedLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#69F0AE"); textSize = 26f; textAlign = Paint.Align.CENTER; isFakeBoldText = true }
+    private val paintSavedPin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E"); style = Paint.Style.FILL }
+    private val paintDestPin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DC2626"); style = Paint.Style.FILL }
+    private val paintDestHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#44DC2626"); style = Paint.Style.FILL }
+    private val paintWaypointPin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F59E0B"); style = Paint.Style.FILL }
+    private val paintWaypointText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0A0D10"); textSize = 20f; textAlign = Paint.Align.CENTER; typeface = tfBold }
+    private val paintSavedLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#16A34A"); textSize = 25f; textAlign = Paint.Align.CENTER; typeface = tfBold }
 
-    private val paintAccuracyRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2400E676"); style = Paint.Style.FILL }
-    private val paintUserGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#3500E676"); style = Paint.Style.FILL }
-    private val paintUserArrow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#00E676"); style = Paint.Style.FILL }
+    private val paintAccuracyRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#222B8CFF"); style = Paint.Style.FILL }
+    private val paintUserGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#302B8CFF"); style = Paint.Style.FILL }
+    private val paintUserArrow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2B8CFF"); style = Paint.Style.FILL }
     private val paintUserBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 3.5f }
 
-    private val paintScaleBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#AA0D141C"); style = Paint.Style.FILL }
-    private val paintScaleLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DCE4EC"); style = Paint.Style.STROKE; strokeWidth = 3f; strokeCap = Paint.Cap.SQUARE }
-    private val paintScaleText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DCE4EC"); textSize = 21f; textAlign = Paint.Align.CENTER; isFakeBoldText = true }
+    private val paintScaleBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val paintScaleLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f; strokeCap = Paint.Cap.SQUARE }
+    private val paintScaleText = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 20f; textAlign = Paint.Align.CENTER; typeface = tfBold }
 
     private val routePath = Path()
     private val arrowPath = Path()
@@ -188,14 +206,50 @@ class HurghadaMapView @JvmOverloads constructor(
     private val bumpDirPath = Path()
     private val chevronPath = Path()
     private val seaPath = Path()
+    private val poiDiamondPath = Path()
 
-    // Reusable per-frame buffers (zero GC churn while panning at 60fps!)
     private val placedLabelBoxes = ArrayList<RectF>(48)
     private val streetBestDistSq = HashMap<Int, Float>(48)
     private val streetBestName = HashMap<Int, String>(48)
     private val streetBestX = HashMap<Int, Float>(48)
     private val streetBestY = HashMap<Int, Float>(48)
+    private val streetBestAngle = HashMap<Int, Float>(48)
     private val scaleRect = RectF()
+
+    init {
+        applyPalette(IndustrialPalette.NIGHT)
+    }
+
+    fun applyPalette(p: IndustrialPalette) {
+        palette = p
+        paintBg.color = p.mapLand
+        paintSeaFill.color = p.mapSea
+        paintSeaShore.color = p.mapShore
+        paintRoadCasing.color = p.roadCasing
+        paintPrimaryEdge.color = p.roadPrimaryEdge
+        paintPrimary.color = p.roadPrimary
+        paintSecondary.color = p.roadSecondary
+        paintTertiary.color = p.roadTertiary
+        paintResidential.color = p.roadResidential
+        paintService.color = p.roadService
+        paintOnewayChevron.color = if (p.isDay) Color.parseColor("#AA334155") else Color.parseColor("#88E2E8F0")
+        paintRouteCasing.color = p.routeCasing
+        paintRoute.color = p.routeFill
+        paintRouteCore.color = p.routeCore
+        paintStreetLabel.color = p.streetText
+        paintLabelHalo.color = p.streetHalo
+        paintDistrictLabel.color = p.districtText
+        paintPoiLabel.color = p.poiLabel
+        paintPoiMinorLabel.color = p.poiMinorLabel
+        paintSavedLabel.color = if (p.isDay) Color.parseColor("#15803D") else Color.parseColor("#4ADE80")
+        paintScaleBg.color = if (p.isDay) Color.parseColor("#DDFFFFFF") else Color.parseColor("#DD13171C")
+        paintScaleLine.color = p.textPrimary
+        paintScaleText.color = p.textPrimary
+        paintUserArrow.color = p.accent
+        paintBumpRing.color = if (p.isDay) Color.WHITE else Color.parseColor("#0A0D10")
+        paintUserBorder.color = Color.WHITE
+        invalidate()
+    }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -207,6 +261,16 @@ class HurghadaMapView @JvmOverloads constructor(
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            val hit = findFeatureAtScreen(e.x, e.y)
+            if (hit != null) {
+                autoFollowHandler.removeCallbacks(autoFollowRunnable)
+                onMapFeatureTap?.invoke(hit)
+                return true
+            }
+            return false
+        }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distX: Float, distY: Float): Boolean {
             if (followUser) followUser = false
@@ -240,6 +304,56 @@ class HurghadaMapView @JvmOverloads constructor(
         }
     })
 
+    private fun latLonToFinalScreen(lat: Double, lon: Double): Pair<Float, Float> {
+        val pY = pivotY()
+        val wx = latLonToWorldScreenX(lon)
+        val wy = latLonToWorldScreenY(lat, pY)
+        if (!headingUp) return wx to wy
+        val cx = width * 0.5f
+        val rad = Math.toRadians((-effectiveBearing()).toDouble())
+        val dx = wx - cx
+        val dy = wy - pY
+        return (cx + dx * cos(rad) - dy * sin(rad)).toFloat() to (pY + dx * sin(rad) + dy * cos(rad)).toFloat()
+    }
+
+    private fun findFeatureAtScreen(sx: Float, sy: Float): MapFeatureHit? {
+        val tapRadiusPx = 38f * resources.displayMetrics.density / 2.2f
+        val hitRad = tapRadiusPx.coerceIn(32f, 52f)
+        var bestDist = hitRad
+        var bestHit: MapFeatureHit? = null
+
+        for (b in bumps) {
+            val (px, py) = latLonToFinalScreen(b.lat, b.lon)
+            val d = hypot(sx - px, sy - py)
+            if (d < bestDist) {
+                bestDist = d
+                bestHit = MapFeatureHit.Bump(b)
+            }
+        }
+        for (sp in savedPlaces) {
+            val (px, py) = latLonToFinalScreen(sp.lat, sp.lon)
+            val d = hypot(sx - px, sy - py)
+            if (d < bestDist) {
+                bestDist = d
+                bestHit = MapFeatureHit.Place(sp)
+            }
+        }
+        for (sc in customShortcuts) {
+            if (sc.points.size < 2) continue
+            val mid = sc.points[sc.points.size / 2]
+            val pts = listOf(sc.points.first(), mid, sc.points.last())
+            for (pt in pts) {
+                val (px, py) = latLonToFinalScreen(pt.lat, pt.lon)
+                val d = hypot(sx - px, sy - py)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestHit = MapFeatureHit.Shortcut(sc)
+                }
+            }
+        }
+        return bestHit
+    }
+
     fun setSafeInsets(topPx: Float, bottomPx: Float) {
         safeTopPx = topPx.coerceAtLeast(120f)
         safeBottomPx = bottomPx.coerceAtLeast(220f)
@@ -267,14 +381,13 @@ class HurghadaMapView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun setRoute(route: NavRoute?, dest: LatLon? = null) {
+    fun setRoute(route: NavRoute?, dest: LatLon? = null, waypoints: List<LatLon> = emptyList()) {
         activeRoute = route
         routeTrimSegIdx = 0
         routeTrimStartPt = null
         destination = dest ?: route?.points?.lastOrNull()
-        if (route != null && userLoc.hasGpsFix) {
-            followUser = true
-        }
+        extraWaypoints = waypoints
+        if (route != null && userLoc.hasGpsFix) followUser = true
         invalidate()
     }
 
@@ -312,9 +425,7 @@ class HurghadaMapView @JvmOverloads constructor(
 
     fun updateCompassHeading(headingDeg: Float) {
         compassBearingDeg = headingDeg
-        if (userLoc.hasGpsFix && userLoc.speedKmh < 6f) {
-            invalidate()
-        }
+        if (userLoc.hasGpsFix && userLoc.speedKmh < 6f) invalidate()
     }
 
     fun updateUserLocation(loc: LiveLocationState) {
@@ -358,9 +469,7 @@ class HurghadaMapView @JvmOverloads constructor(
         val spanM_X = ((maxLon - minLon) * GeoMath.METERS_PER_DEG_LON).coerceAtLeast(180.0)
         val usableW = (width * 0.72).coerceAtLeast(200.0)
         val usableH = (height - safeTopPx - safeBottomPx - 120f).coerceAtLeast(220f).toDouble()
-        val zoomX = (usableW / spanM_X).toFloat()
-        val zoomY = (usableH / spanM_Y).toFloat()
-        pxPerMeter = min(zoomX, zoomY).coerceIn(MIN_ZOOM, 3.5f)
+        pxPerMeter = min((usableW / spanM_X).toFloat(), (usableH / spanM_Y).toFloat()).coerceIn(MIN_ZOOM, 3.5f)
         invalidate()
         scheduleAutoFollow(9000L)
     }
@@ -412,9 +521,10 @@ class HurghadaMapView @JvmOverloads constructor(
         val sinR = sin(rotRad)
         val wx = dx * cosR - dy * sinR
         val wy = dx * sinR + dy * cosR
-        val lon = centerLon + (wx / pxPerMeter) / GeoMath.METERS_PER_DEG_LON
-        val lat = centerLat - (wy / pxPerMeter) / GeoMath.METERS_PER_DEG_LAT
-        return LatLon(lat, lon)
+        return LatLon(
+            centerLat - (wy / pxPerMeter) / GeoMath.METERS_PER_DEG_LAT,
+            centerLon + (wx / pxPerMeter) / GeoMath.METERS_PER_DEG_LON
+        )
     }
 
     private fun tryDrawLabel(
@@ -424,7 +534,8 @@ class HurghadaMapView @JvmOverloads constructor(
         wy: Float,
         paint: Paint,
         mapRot: Float,
-        pY: Float
+        pY: Float,
+        worldAngleDeg: Float = Float.NaN
     ): Boolean {
         if (placedLabelBoxes.size >= 40) return false
         val cx = width * 0.5f
@@ -440,26 +551,38 @@ class HurghadaMapView @JvmOverloads constructor(
             sx = wx
             sy = wy
         }
-
-        // Reject offscreen / behind-chrome labels BEFORE calling expensive measureText()
-        if (sx < 28f || sx > width - 28f || sy < safeTopPx || sy > height - safeBottomPx) return false
+        if (sx < 34f || sx > width - 34f || sy < safeTopPx || sy > height - safeBottomPx) return false
 
         val clipped = if (text.length > 26) text.substring(0, 25) + "…" else text
         val tw = paint.measureText(clipped)
         val th = paint.textSize
 
-        val box = RectF(sx - tw * 0.5f - 8f, sy - th - 4f, sx + tw * 0.5f + 8f, sy + 6f)
+        val box = if (worldAngleDeg.isNaN()) {
+            RectF(sx - tw * 0.5f - 8f, sy - th - 4f, sx + tw * 0.5f + 8f, sy + 6f)
+        } else {
+            val r = (max(tw * 0.35f, th) + 6f).coerceAtMost(72f)
+            RectF(sx - r, sy - th - 6f, sx + r, sy + 8f)
+        }
         for (existing in placedLabelBoxes) {
             if (RectF.intersects(box, existing)) return false
         }
         placedLabelBoxes.add(box)
 
         paintLabelHalo.textSize = paint.textSize
-        paintLabelHalo.isFakeBoldText = paint.isFakeBoldText
+        paintLabelHalo.typeface = paint.typeface
         canvas.save()
-        if (headingUp) canvas.rotate(-mapRot, wx, wy)
-        canvas.drawText(clipped, wx, wy, paintLabelHalo)
-        canvas.drawText(clipped, wx, wy, paint)
+        canvas.translate(wx, wy)
+        if (!worldAngleDeg.isNaN()) {
+            // Keep street names aligned along the road AND always upright on screen
+            var finalDeg = worldAngleDeg + mapRot
+            while (finalDeg > 90f) finalDeg -= 180f
+            while (finalDeg < -90f) finalDeg += 180f
+            canvas.rotate(finalDeg - mapRot)
+        } else if (headingUp) {
+            canvas.rotate(-mapRot)
+        }
+        canvas.drawText(clipped, 0f, 0f, paintLabelHalo)
+        canvas.drawText(clipped, 0f, 0f, paint)
         canvas.restore()
         return true
     }
@@ -483,6 +606,7 @@ class HurghadaMapView @JvmOverloads constructor(
         streetBestName.clear()
         streetBestX.clear()
         streetBestY.clear()
+        streetBestAngle.clear()
 
         val cx = width * 0.5f
         val pY = pivotY()
@@ -490,16 +614,14 @@ class HurghadaMapView @JvmOverloads constructor(
         val mapRot = if (headingUp) -bearing else 0f
 
         canvas.save()
-        if (headingUp) {
-            canvas.rotate(mapRot, cx, pY)
-        }
+        if (headingUp) canvas.rotate(mapRot, cx, pY)
 
         val diagMeters = hypot(width.toDouble(), height.toDouble()) * 0.70 / pxPerMeter
         val dLat = diagMeters / GeoMath.METERS_PER_DEG_LAT
         val dLon = diagMeters / GeoMath.METERS_PER_DEG_LON
         val eastEdgeLon = max(34.15, centerLon + dLon + 0.15)
 
-        // 1. Red Sea coastlines (all stitched chains) & islands
+        // 1. Red Sea coastlines & islands
         for (coast in data.coastLines) {
             if (coast.size < 6) continue
             seaPath.reset()
@@ -509,10 +631,8 @@ class HurghadaMapView @JvmOverloads constructor(
                 seaPath.lineTo(latLonToWorldScreenX(coast[i + 1]), latLonToWorldScreenY(coast[i], pY))
                 i += 2
             }
-            val endLat = coast[coast.size - 2]
-            val startLat = coast[0]
-            seaPath.lineTo(latLonToWorldScreenX(eastEdgeLon), latLonToWorldScreenY(endLat - 0.15, pY))
-            seaPath.lineTo(latLonToWorldScreenX(eastEdgeLon), latLonToWorldScreenY(startLat + 0.15, pY))
+            seaPath.lineTo(latLonToWorldScreenX(eastEdgeLon), latLonToWorldScreenY(coast[coast.size - 2] - 0.15, pY))
+            seaPath.lineTo(latLonToWorldScreenX(eastEdgeLon), latLonToWorldScreenY(coast[0] + 0.15, pY))
             seaPath.close()
             canvas.drawPath(seaPath, paintSeaFill)
             canvas.drawPath(seaPath, paintSeaShore)
@@ -536,16 +656,16 @@ class HurghadaMapView @JvmOverloads constructor(
         val minGy = floor((centerLat - dLat) / HurghadaMapData.GRID_CELL_DEG).toInt()
         val maxGy = floor((centerLat + dLat) / HurghadaMapData.GRID_CELL_DEG).toInt()
 
-        paintPrimary.strokeWidth = (12.0f * pxPerMeter).coerceIn(4.5f, 118f)
+        paintPrimary.strokeWidth = (12.5f * pxPerMeter).coerceIn(5.0f, 120f)
         paintSecondary.strokeWidth = (10.0f * pxPerMeter).coerceIn(3.5f, 94f)
-        paintTertiary.strokeWidth = (8.5f * pxPerMeter).coerceIn(2.6f, 78f)
-        paintResidential.strokeWidth = (6.8f * pxPerMeter).coerceIn(2.0f, 64f)
-        paintService.strokeWidth = (5.0f * pxPerMeter).coerceIn(1.5f, 46f)
+        paintTertiary.strokeWidth = (8.2f * pxPerMeter).coerceIn(2.6f, 76f)
+        paintResidential.strokeWidth = (6.4f * pxPerMeter).coerceIn(2.0f, 60f)
+        paintService.strokeWidth = (4.8f * pxPerMeter).coerceIn(1.5f, 44f)
         paintAvoided.strokeWidth = (7.0f * pxPerMeter).coerceIn(5.0f, 20f)
 
         val showResidential = pxPerMeter >= 0.14f
         val showService = pxPerMeter >= 0.30f
-        val showCasing = pxPerMeter >= 0.90f
+        val showCasing = pxPerMeter >= 0.72f
         val showOnewayArrows = pxPerMeter >= 1.35f
         val showStreetLabels = pxPerMeter >= 0.45f
         val showResStreetLabels = pxPerMeter >= 0.85f
@@ -569,26 +689,27 @@ class HurghadaMapView @JvmOverloads constructor(
             }
         }
 
-        // PASS 1: Road outer casings
+        // PASS 1: Road outer casings (stronger separation in both Night & Sun Mode)
         if (showCasing) {
-            val casingPad = (5f + pxPerMeter * 0.6f).coerceIn(5f, 10f)
+            val casingPad = (4.5f + pxPerMeter * 0.6f).coerceIn(4.5f, 9f)
             for (i in 0 until visCount) {
                 val s = visibleSegsBuf[i]
                 val rc = data.segClass[s].toInt()
                 val u = data.segN1[s]
                 val v = data.segN2[s]
-                paintRoadCasing.strokeWidth = roadPaintForClass(rc).strokeWidth + casingPad
+                val cp = if (rc == 1) paintPrimaryEdge else paintRoadCasing
+                cp.strokeWidth = roadPaintForClass(rc).strokeWidth + casingPad
                 canvas.drawLine(
                     latLonToWorldScreenX(data.nodeLon[u]),
                     latLonToWorldScreenY(data.nodeLat[u], pY),
                     latLonToWorldScreenX(data.nodeLon[v]),
                     latLonToWorldScreenY(data.nodeLat[v], pY),
-                    paintRoadCasing
+                    cp
                 )
             }
         }
 
-        // PASS 2: Road fills cleanly from minor (5) up to major (1)
+        // PASS 2: Road fills + angled street label tracking
         val hasAvoided = avoidedWayIds.isNotEmpty()
         for (targetClass in 5 downTo 1) {
             if (targetClass == 4 && !showResidential) continue
@@ -614,8 +735,7 @@ class HurghadaMapView @JvmOverloads constructor(
                     if (ow != 0) {
                         val dx = x2 - x1
                         val dy = y2 - y1
-                        val segPx = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                        if (segPx >= 42f) {
+                        if (hypot(dx.toDouble(), dy.toDouble()) >= 42.0) {
                             val mx = (x1 + x2) * 0.5f
                             val my = (y1 + y2) * 0.5f
                             var angDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
@@ -637,22 +757,26 @@ class HurghadaMapView @JvmOverloads constructor(
                 if (showStreetLabels && (targetClass <= 3 || (showResStreetLabels && targetClass == 4))) {
                     val nIdx = data.segNameIdx[s]
                     if (nIdx > 0) {
-                        val mx = (x1 + x2) * 0.5f
-                        val my = (y1 + y2) * 0.5f - 10f
-                        val dSq = (mx - cx) * (mx - cx) + (my - pY) * (my - pY)
-                        val prev = streetBestDistSq[nIdx]
-                        if (prev == null || dSq < prev) {
-                            streetBestDistSq[nIdx] = dSq
-                            streetBestName[nIdx] = data.names[nIdx]
-                            streetBestX[nIdx] = mx
-                            streetBestY[nIdx] = my
+                        val segPx = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
+                        if (segPx >= 28f) {
+                            val mx = (x1 + x2) * 0.5f
+                            val my = (y1 + y2) * 0.5f
+                            val dSq = (mx - cx) * (mx - cx) + (my - pY) * (my - pY)
+                            val prev = streetBestDistSq[nIdx]
+                            if (prev == null || dSq < prev) {
+                                streetBestDistSq[nIdx] = dSq
+                                streetBestName[nIdx] = data.names[nIdx]
+                                streetBestX[nIdx] = mx
+                                streetBestY[nIdx] = my
+                                streetBestAngle[nIdx] = Math.toDegrees(atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())).toFloat()
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 2b. Personal & Discovered Shortcuts (emerald dashed overlay)
+        // 2b. Personal & Discovered Shortcuts
         if (customShortcuts.isNotEmpty() && pxPerMeter >= 0.30f) {
             paintShortcutLine.strokeWidth = (4.8f * pxPerMeter).coerceIn(3.5f, 12f)
             for (sc in customShortcuts) {
@@ -662,12 +786,12 @@ class HurghadaMapView @JvmOverloads constructor(
                 for (i in 1 until sc.points.size) {
                     routePath.lineTo(latLonToWorldScreenX(sc.points[i].lon), latLonToWorldScreenY(sc.points[i].lat, pY))
                 }
-                paintShortcutLine.alpha = if (sc.confirmed) 185 else 95
+                paintShortcutLine.alpha = if (sc.confirmed) 210 else 105
                 canvas.drawPath(routePath, paintShortcutLine)
             }
         }
 
-        // 3. Active navigation route polyline
+        // 3. Active navigation route polyline (sharp bordered industrial ribbon)
         val route = activeRoute
         if (route != null && route.points.size >= 2) {
             routePath.reset()
@@ -678,11 +802,11 @@ class HurghadaMapView @JvmOverloads constructor(
                 val pt = route.points[i]
                 routePath.lineTo(latLonToWorldScreenX(pt.lon), latLonToWorldScreenY(pt.lat, pY))
             }
-            val baseW = (6.5f * pxPerMeter).coerceIn(7f, 24f)
-            paintRouteGlow.strokeWidth = baseW * 1.9f
+            val baseW = (6.8f * pxPerMeter).coerceIn(8f, 24f)
+            paintRouteCasing.strokeWidth = baseW + 6f
             paintRoute.strokeWidth = baseW
-            paintRouteCore.strokeWidth = (baseW * 0.28f).coerceAtLeast(2f)
-            canvas.drawPath(routePath, paintRouteGlow)
+            paintRouteCore.strokeWidth = (baseW * 0.24f).coerceAtLeast(2f)
+            canvas.drawPath(routePath, paintRouteCasing)
             canvas.drawPath(routePath, paintRoute)
             canvas.drawPath(routePath, paintRouteCore)
         }
@@ -696,29 +820,21 @@ class HurghadaMapView @JvmOverloads constructor(
         if (pxPerMeter <= 1.2f) {
             for (dist in data.districts) {
                 if (dist.lat < minLat || dist.lat > maxLat || dist.lon < minLon || dist.lon > maxLon) continue
-                tryDrawLabel(
-                    canvas,
-                    dist.name,
-                    latLonToWorldScreenX(dist.lon),
-                    latLonToWorldScreenY(dist.lat, pY),
-                    paintDistrictLabel,
-                    mapRot,
-                    pY
-                )
+                tryDrawLabel(canvas, dist.name, latLonToWorldScreenX(dist.lon), latLonToWorldScreenY(dist.lat, pY), paintDistrictLabel, mapRot, pY)
             }
         }
 
-        // 5. Saved User Places
+        // 5. Saved User Places (square-pin badge for crisp industrial silhouette)
         for (sp in savedPlaces) {
             if (sp.lat < minLat || sp.lat > maxLat || sp.lon < minLon || sp.lon > maxLon) continue
             val sx = latLonToWorldScreenX(sp.lon)
             val sy = latLonToWorldScreenY(sp.lat, pY)
-            canvas.drawCircle(sx, sy, 11f, paintSavedPin)
-            canvas.drawCircle(sx, sy, 11f, paintUserBorder)
-            tryDrawLabel(canvas, sp.name, sx, sy - 20f, paintSavedLabel, mapRot, pY)
+            canvas.drawRoundRect(sx - 10f, sy - 10f, sx + 10f, sy + 10f, 4f, 4f, paintSavedPin)
+            canvas.drawRoundRect(sx - 10f, sy - 10f, sx + 10f, sy + 10f, 4f, 4f, paintUserBorder)
+            tryDrawLabel(canvas, sp.name, sx, sy - 18f, paintSavedLabel, mapRot, pY)
         }
 
-        // 6. Landmarks / POIs
+        // 6. Category-Distinct Landmarks / POIs
         if (pxPerMeter >= 0.35f) {
             val showMinorPois = pxPerMeter >= 0.85f
             for (gx in minGx..maxGx) {
@@ -730,17 +846,15 @@ class HurghadaMapView @JvmOverloads constructor(
                         if (poi.priority > 1 && !showMinorPois) continue
                         val px = latLonToWorldScreenX(poi.lon)
                         val py = latLonToWorldScreenY(poi.lat, pY)
-                        val dotPaint = if (poi.priority == 1) paintPoiMajorDot else paintPoiMinorDot
+                        drawPoiGlyph(canvas, poi, px, py)
                         val lblPaint = if (poi.priority == 1) paintPoiLabel else paintPoiMinorLabel
-                        val radius = if (poi.priority == 1) 6.5f else 4.5f
-                        canvas.drawCircle(px, py, radius, dotPaint)
-                        tryDrawLabel(canvas, poi.nameAr, px, py - 12f, lblPaint, mapRot, pY)
+                        tryDrawLabel(canvas, poi.nameAr, px, py - 14f, lblPaint, mapRot, pY)
                     }
                 }
             }
         }
 
-        // 7. Center-weighted Street Name Labels
+        // 7. Angled Street Name Labels
         if (streetBestName.isNotEmpty()) {
             val sortedEntries = streetBestDistSq.entries.sortedBy { it.value }
             var drawn = 0
@@ -749,11 +863,12 @@ class HurghadaMapView @JvmOverloads constructor(
                 val name = streetBestName[e.key] ?: continue
                 val mx = streetBestX[e.key] ?: continue
                 val my = streetBestY[e.key] ?: continue
-                if (tryDrawLabel(canvas, name, mx, my, paintStreetLabel, mapRot, pY)) drawn++
+                val ang = streetBestAngle[e.key] ?: Float.NaN
+                if (tryDrawLabel(canvas, name, mx, my, paintStreetLabel, mapRot, pY, ang)) drawn++
             }
         }
 
-        // 8. Speed Bump & Deep Pothole Markers (confirmed vs pending "محتمل")
+        // 8. Speed Bump & Deep Pothole Markers (tap directly on map to edit/delete!)
         for (b in bumps) {
             if (b.lat < minLat || b.lat > maxLat || b.lon < minLon || b.lon > maxLon) continue
             val bx = latLonToWorldScreenX(b.lon)
@@ -787,7 +902,6 @@ class HurghadaMapView @JvmOverloads constructor(
             if (headingUp) canvas.rotate(-mapRot)
             bumpPath.reset()
             if (isPothole) {
-                // Inverted dip icon for potholes
                 bumpPath.moveTo(-8.5f, -3.5f)
                 bumpPath.lineTo(-4.5f, -3.5f)
                 bumpPath.cubicTo(-2.8f, -3.5f, -2.2f, 5f, 0f, 5f)
@@ -809,13 +923,26 @@ class HurghadaMapView @JvmOverloads constructor(
             canvas.restore()
         }
 
+        // 8b. Multi-Stop Intermediate Waypoints
+        extraWaypoints.forEachIndexed { idx, wp ->
+            val wx = latLonToWorldScreenX(wp.lon)
+            val wy = latLonToWorldScreenY(wp.lat, pY)
+            canvas.drawCircle(wx, wy, 14f, paintWaypointPin)
+            canvas.drawCircle(wx, wy, 14f, paintUserBorder)
+            canvas.save()
+            canvas.translate(wx, wy)
+            if (headingUp) canvas.rotate(-mapRot)
+            canvas.drawText((idx + 1).toString(), 0f, 7f, paintWaypointText)
+            canvas.restore()
+        }
+
         // 9. Destination Pin
         destination?.let { dest ->
             val dx = latLonToWorldScreenX(dest.lon)
             val dy = latLonToWorldScreenY(dest.lat, pY)
-            canvas.drawCircle(dx, dy, 26f, paintDestHalo)
-            canvas.drawCircle(dx, dy, 15f, paintDestPin)
-            canvas.drawCircle(dx, dy, 15f, paintUserBorder)
+            canvas.drawCircle(dx, dy, 25f, paintDestHalo)
+            canvas.drawCircle(dx, dy, 14f, paintDestPin)
+            canvas.drawCircle(dx, dy, 14f, paintUserBorder)
         }
 
         // 10. Rider Directional Arrow
@@ -826,15 +953,15 @@ class HurghadaMapView @JvmOverloads constructor(
                 val accPx = (userLoc.accuracyM * pxPerMeter).coerceIn(22f, 170f)
                 canvas.drawCircle(ux, uy, accPx, paintAccuracyRing)
             }
-            canvas.drawCircle(ux, uy, 24f, paintUserGlow)
+            canvas.drawCircle(ux, uy, 22f, paintUserGlow)
             canvas.save()
             canvas.translate(ux, uy)
             canvas.rotate(bearing)
             arrowPath.reset()
             arrowPath.moveTo(0f, -21f)
-            arrowPath.lineTo(14f, 15f)
-            arrowPath.lineTo(0f, 8f)
-            arrowPath.lineTo(-14f, 15f)
+            arrowPath.lineTo(14f, 14f)
+            arrowPath.lineTo(0f, 7f)
+            arrowPath.lineTo(-14f, 14f)
             arrowPath.close()
             canvas.drawPath(arrowPath, paintUserArrow)
             canvas.drawPath(arrowPath, paintUserBorder)
@@ -843,8 +970,34 @@ class HurghadaMapView @JvmOverloads constructor(
 
         canvas.restore()
 
-        // 11. Subtle Scale Bar (screen space, bottom-right above dock)
+        // 11. Sharp Industrial Scale Bar
         drawScaleBar(canvas)
+    }
+
+    private fun drawPoiGlyph(canvas: Canvas, poi: PoiItem, px: Float, py: Float) {
+        val cat = poi.category
+        when {
+            cat.contains("بنزين") -> {
+                poiDiamondPath.reset()
+                poiDiamondPath.moveTo(px, py - 8f)
+                poiDiamondPath.lineTo(px + 8f, py)
+                poiDiamondPath.lineTo(px, py + 8f)
+                poiDiamondPath.lineTo(px - 8f, py)
+                poiDiamondPath.close()
+                canvas.drawPath(poiDiamondPath, paintPoiFuel)
+            }
+            cat.contains("صيدل") || cat.contains("مستشف") || cat.contains("عياد") -> {
+                canvas.drawRoundRect(px - 7.5f, py - 7.5f, px + 7.5f, py + 7.5f, 3f, 3f, if (cat.contains("مستشف")) paintDestPin else paintPoiHealth)
+                canvas.drawLine(px - 4f, py, px + 4f, py, paintPoiGlyphStroke)
+                canvas.drawLine(px, py - 4f, px, py + 4f, paintPoiGlyphStroke)
+            }
+            cat.contains("مسجد") -> {
+                canvas.drawCircle(px, py, 7f, paintPoiMosque)
+                canvas.drawCircle(px, py, 2.5f, paintPoiGlyphStroke)
+            }
+            poi.priority == 1 -> canvas.drawRoundRect(px - 5.5f, py - 5.5f, px + 5.5f, py + 5.5f, 2f, 2f, paintPoiMajor)
+            else -> canvas.drawCircle(px, py, 4f, paintPoiMinor)
+        }
     }
 
     private fun drawScaleBar(canvas: Canvas) {
@@ -863,14 +1016,14 @@ class HurghadaMapView @JvmOverloads constructor(
         val barPx = (niceMeters * pxPerMeter).coerceIn(48f, 170f)
         val label = if (niceMeters >= 1000f) "${(niceMeters / 1000f).toInt()} كم" else "${niceMeters.toInt()} م"
 
-        val right = width - 28f
+        val right = width - 26f
         val left = right - barPx
         val bottom = height - (safeBottomPx - 14f).coerceAtLeast(180f)
-        scaleRect.set(left - 12f, bottom - 32f, right + 12f, bottom + 10f)
-        canvas.drawRoundRect(scaleRect, 12f, 12f, paintScaleBg)
+        scaleRect.set(left - 10f, bottom - 30f, right + 10f, bottom + 8f)
+        canvas.drawRoundRect(scaleRect, 6f, 6f, paintScaleBg)
         canvas.drawLine(left, bottom, right, bottom, paintScaleLine)
-        canvas.drawLine(left, bottom - 8f, left, bottom, paintScaleLine)
-        canvas.drawLine(right, bottom - 8f, right, bottom, paintScaleLine)
-        canvas.drawText(label, (left + right) * 0.5f, bottom - 9f, paintScaleText)
+        canvas.drawLine(left, bottom - 7f, left, bottom, paintScaleLine)
+        canvas.drawLine(right, bottom - 7f, right, bottom, paintScaleLine)
+        canvas.drawText(label, (left + right) * 0.5f, bottom - 8f, paintScaleText)
     }
 }

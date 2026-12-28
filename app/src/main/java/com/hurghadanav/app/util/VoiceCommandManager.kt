@@ -50,7 +50,7 @@ class VoiceCommandManager(
             return
         }
         isSearchDialogMode = false
-        startSingleShotInternal("🔴 اتكلم: قول «مطب» أو «وديني + المكان» أو «بحث»")
+        startSingleShotInternal("اتكلم: قول «مطب» أو «وديني + المكان» أو «بحث»")
     }
 
     fun startSearchDictation() {
@@ -59,7 +59,7 @@ class VoiceCommandManager(
             return
         }
         isSearchDialogMode = true
-        startSingleShotInternal("🔴 اتكلم دلوقتي وقول اسم المكان...")
+        startSingleShotInternal("اتكلم دلوقتي وقول اسم المكان...")
     }
 
     fun stop() {
@@ -119,9 +119,9 @@ class VoiceCommandManager(
         override fun onReadyForSpeech(params: Bundle?) {}
         override fun onBeginningOfSpeech() {
             if (isSearchDialogMode) {
-                onSearchDictationPartial("🎙 سامعك...")
+                onSearchDictationPartial("سامعك...")
             } else {
-                onListeningStateChanged(true, "🎙 سامعك...")
+                onListeningStateChanged(true, "سامعك...")
             }
         }
 
@@ -135,9 +135,9 @@ class VoiceCommandManager(
             if (first.isEmpty()) return
 
             if (isSearchDialogMode) {
-                onSearchDictationPartial("🎙 $first")
+                onSearchDictationPartial("$first")
             } else {
-                onListeningStateChanged(true, "🎙 $first")
+                onListeningStateChanged(true, "$first")
                 // Instant trigger if rider simply said "مطب"
                 val norm = GeoMath.normalizeArabic(first)
                 if (isBumpUtterance(norm)) {

@@ -45,12 +45,18 @@ class BumpAutoDetector(
 
     // Rolling vertical acceleration noise floor (captures rough asphalt vs smooth road)
     private var noiseRmsSq = 0.35f
+    @Volatile
+    private var sensitivityScale = 1.0f // <1.0 more sensitive, >1.0 firmer (rough roads)
 
     // Pending wave state for bump vs pothole confirmation
     private var pendingKind: HazardType? = null
     private var pendingPeak = 0f
     private var pendingPeakMs = 0L
     private var pendingGyroSeen = 0f
+
+    fun setSensitivity(scale: Float) {
+        sensitivityScale = scale.coerceIn(0.65f, 1.50f)
+    }
 
     fun start() {
         if (running) return
@@ -199,10 +205,11 @@ class BumpAutoDetector(
 
         if (isMostlyHorizontal) return
 
-        // Slightly tighter thresholds at lower city speed (10-25 km/h), slightly higher on rough highways
+        // Slightly tighter thresholds at lower city speed (10-25 km/h), scaled by rider's sensitivity slider
         val speedFactor = if (speedKmh < 22f) 0.92f else 1.04f
-        val bumpThresh = (4.2f.coerceAtLeast(noiseRms * 2.8f)) * speedFactor
-        val potholeThresh = (4.8f.coerceAtLeast(noiseRms * 3.1f)) * speedFactor
+        val sens = sensitivityScale
+        val bumpThresh = (4.2f.coerceAtLeast(noiseRms * 2.8f)) * speedFactor * sens
+        val potholeThresh = (4.8f.coerceAtLeast(noiseRms * 3.1f)) * speedFactor * sens
 
         val gyroNow = if (nowMs - lastGyroMs <= 250L) lastGyroMag else 0f
         if (aVert >= bumpThresh) {

@@ -117,13 +117,25 @@ class AlertAudioManager(private val context: Context) {
     }
 
     fun play(kind: AlertKind, vibrate: Boolean = true, soundEnabled: Boolean = true) {
+        // Distinct haptic signatures so riders feel turns without looking at the screen:
+        // RIGHT = 1 long pulse | LEFT = 2 short pulses | UTURN = 2 long | BUMP = 3 rapid | POTHOLE = heavy triple
         if (vibrate) {
             when (kind) {
-                AlertKind.BUMP -> vibrateMs(longArrayOf(0, 140, 80, 180))
-                AlertKind.POTHOLE -> vibrateMs(longArrayOf(0, 180, 70, 180, 70, 140))
-                AlertKind.ARRIVED, AlertKind.SHORTCUT_SAVED -> vibrateMs(longArrayOf(0, 100, 60, 100))
-                AlertKind.LOGGED, AlertKind.POTHOLE_LOGGED, AlertKind.SHORTCUT_START -> vibrateMs(longArrayOf(0, 65))
-                else -> vibrateMs(longArrayOf(0, 85))
+                AlertKind.RIGHT, AlertKind.SLIGHT_RIGHT, AlertKind.ROUNDABOUT_RIGHT ->
+                    vibrateMs(longArrayOf(0, 260))
+                AlertKind.LEFT, AlertKind.SLIGHT_LEFT, AlertKind.ROUNDABOUT_LEFT ->
+                    vibrateMs(longArrayOf(0, 85, 85, 85))
+                AlertKind.UTURN, AlertKind.ROUNDABOUT_UTURN ->
+                    vibrateMs(longArrayOf(0, 200, 100, 200))
+                AlertKind.BUMP ->
+                    vibrateMs(longArrayOf(0, 80, 55, 80, 55, 80))
+                AlertKind.POTHOLE ->
+                    vibrateMs(longArrayOf(0, 170, 65, 170, 65, 170))
+                AlertKind.ARRIVED, AlertKind.SHORTCUT_SAVED ->
+                    vibrateMs(longArrayOf(0, 75, 65, 160))
+                AlertKind.LOGGED, AlertKind.POTHOLE_LOGGED, AlertKind.SHORTCUT_START ->
+                    vibrateMs(longArrayOf(0, 65))
+                else -> vibrateMs(longArrayOf(0, 75))
             }
         }
         if (!soundEnabled) return
@@ -143,6 +155,40 @@ class AlertAudioManager(private val context: Context) {
 
         // Priority 3: Built-in crisp tones fallback
         playBuiltInTone(kind)
+    }
+
+    fun playPackPreview(kind: AlertKind, pack: VoicePack) {
+        val custom = voiceFileFor(kind)
+        if (custom.exists() && custom.length() > 500L && playFileAsync(custom.absolutePath, kind)) return
+        val resId = bundledResIdFor(kind, pack)
+        if (resId != 0 && playRawResAsync(resId, kind)) return
+        playBuiltInTone(kind)
+    }
+
+    companion object {
+        fun labelAr(kind: AlertKind): String = when (kind) {
+            AlertKind.BUMP -> "تحذير مطب"
+            AlertKind.POTHOLE -> "تحذير حفرة"
+            AlertKind.RIGHT -> "لف يمين"
+            AlertKind.SLIGHT_RIGHT -> "اميل يمين"
+            AlertKind.LEFT -> "لف شمال"
+            AlertKind.SLIGHT_LEFT -> "اميل شمال"
+            AlertKind.UTURN -> "يوتيرن"
+            AlertKind.ROUNDABOUT_RIGHT -> "صينية يمين"
+            AlertKind.ROUNDABOUT_LEFT -> "صينية شمال"
+            AlertKind.ROUNDABOUT_STRAIGHT -> "عدّي الصينية"
+            AlertKind.ROUNDABOUT_UTURN -> "لف الصينية وارجع"
+            AlertKind.STRAIGHT -> "كمل طوالي"
+            AlertKind.ARRIVED -> "وصلت"
+            AlertKind.LOGGED -> "تم تسجيل المطب"
+            AlertKind.POTHOLE_LOGGED -> "تم تسجيل الحفرة"
+            AlertKind.REROUTE -> "إعادة التوجيه"
+            AlertKind.SHORTCUT_START -> "بدأ تسجيل اختصار"
+            AlertKind.SHORTCUT_SAVED -> "تم حفظ الاختصار"
+            AlertKind.AVOIDED -> "تم تجنب الشارع"
+            AlertKind.WORK_START -> "بداية وضع الشغل"
+            AlertKind.WORK_STOP -> "إنهاء وضع الشغل"
+        }
     }
 
     private fun playFileAsync(path: String, fallbackKind: AlertKind): Boolean {

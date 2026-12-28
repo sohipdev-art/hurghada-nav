@@ -63,6 +63,7 @@ class WorkModeService : Service(), LocationListener {
         const val PREFS_NAME = "hurghada_nav_prefs"
         const val KEY_CALIBRATION_SENSORS = "calibration_sensors"
         const val KEY_AUTO_DETECT_BUMPS = "auto_detect_bumps"
+        const val KEY_BUMP_SENSITIVITY = "bump_sensitivity_scale" // 0.70 sensitive .. 1.40 firm
         const val KEY_SOUND_ENABLED = "sound_enabled"
         const val KEY_VIBRATE_ENABLED = "vibrate_enabled"
         const val KEY_ALERT_DISTANCE_SCALE = "bump_alert_scale"
@@ -70,6 +71,10 @@ class WorkModeService : Service(), LocationListener {
         const val KEY_READ_MESSAGES_ENABLED = "read_messages_enabled"
         const val KEY_KM_PER_LITER = "km_per_liter"
         const val KEY_FUEL_PRICE_EGP = "fuel_price_egp"
+        const val KEY_THEME_MODE = "theme_mode" // auto | day | night
+        const val KEY_SHIFT_STARTED_MS = "shift_started_ms"
+        const val KEY_SHIFT_ORDERS_COUNT = "shift_orders_count"
+        const val KEY_SHIFT_DIST_M = "shift_dist_m"
     }
 
     private lateinit var locationManager: LocationManager
@@ -166,6 +171,8 @@ class WorkModeService : Service(), LocationListener {
         } else {
             sensorRecorder.stop()
         }
+        val sens = prefs.getFloat(KEY_BUMP_SENSITIVITY, 1.0f).coerceIn(0.65f, 1.50f)
+        bumpAutoDetector.setSensitivity(sens)
         if (prefs.getBoolean(KEY_AUTO_DETECT_BUMPS, true)) {
             bumpAutoDetector.start()
         } else {
@@ -534,7 +541,7 @@ class WorkModeService : Service(), LocationListener {
         val hType = WorkModeBus.activeHazardType.value
         val routeSum = WorkModeBus.activeRouteSummary.value
         val text = when {
-            warn != null -> if (hType == HazardType.POTHOLE) "⚠️ حفرة قدامك بعد $warn متر!" else "⚠️ مطب قدامك بعد $warn متر!"
+            warn != null -> if (hType == HazardType.POTHOLE) "حفرة قدامك بعد $warn م" else "مطب قدامك بعد $warn م"
             !routeSum.isNullOrBlank() -> "$routeSum • ${state.speedKmh.toInt()} كم/س"
             else -> {
                 val modeTag = when {
