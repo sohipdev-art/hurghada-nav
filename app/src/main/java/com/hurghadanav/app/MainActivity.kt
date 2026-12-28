@@ -920,59 +920,165 @@ class MainActivity : AppCompatActivity() {
         val hasSharedPayload = intent.action == Intent.ACTION_SEND || intent.data != null
         if (!hasSharedPayload) return
 
-        toast("جاري استخراج الموقع من الرابط...")
+        toast("جاري استخراج الموقع الدقيق من الرابط...")
         uiScope.launch {
             val parsed = withContext(Dispatchers.IO) { LocationIntentParser.parseIntent(intent) }
             when (parsed) {
                 is ParsedLocationIntent.Coordinates -> {
-                    toast("تم استلام اللوكيشن: ${parsed.label} ✓")
+                    toast("تم تحديد اللوكيشن بدقة: ${parsed.label} ✓")
                     startRouteTo(parsed.latLon, parsed.label)
                 }
-                is ParsedLocationIntent.NeedsWebView -> resolveGoogleLinkViaWebView(parsed.url, parsed.hintLabel)
+                is ParsedLocationIntent.NeedsWebView -> {
+                    resolveGoogleLinkViaWebView(parsed.url, parsed.hintLabel, parsed.fallbackCameraCoords)
+                }
+                is ParsedLocationIntent.NeedsManualPick -> {
+                    toast(parsed.message)
+                    showOfflineSearchDialog(initialQuery = parsed.query, autoRouteIfStrongMatch = false)
+                }
                 is ParsedLocationIntent.SearchText -> {
                     parsed.networkHint?.let { toast(it) }
                     if (parsed.query.isNotBlank()) {
-                        showOfflineSearchDialog(initialQuery = parsed.query, autoRouteIfStrongMatch = true)
+                        showOfflineSearchDialog(initialQuery = parsed.query, autoRouteIfStrongMatch = false)
                     }
                 }
-                null -> toast("ملقتش إحداثيات في الرابط ده — اتأكد إن النت مفتوح")
+                null -> toast("ملقتش إحداثيات في الرابط ده — اتأكد إن النت مفتوح أو انسخ الإحداثيات")
             }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun resolveGoogleLinkViaWebView(url: String, hintLabel: String?) {
+    private fun resolveGoogleLinkViaWebView(url: String, hintLabel: String?, initialCameraFallback: LatLon? = null) {
         destroyResolverWebView()
         var finished = false
+        var bestCameraFallback: LatLon? = initialCameraFallback
+        var latestUrl: String = url
+        val queriedFtids = HashSet<String>()
+
+        try {
+            val cm = android.webkit.CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setCookie(
+                "https://www.google.com",
+                "CONSENT=YES+cb.20240101-00-p0.en+FX+999; Domain=.google.com; Path=/"
+            )
+            cm.setCookie(
+                "https://www.google.com",
+                "SOCS=CAESHAgBEhJnd3NfMjAyNDAxMDEtMF9SQzIaAmVuIAEaBgiA_LyaBg; Domain=.google.com; Path=/"
+            )
+        } catch (_: Exception) { }
+
         val wv = WebView(this)
         activeResolverWebView = wv
 
-        fun complete(coords: LatLon?, label: String?) {
+        fun complete(coords: LatLon?, label: String?, isExact: Boolean = true) {
             if (finished) return
             finished = true
             destroyResolverWebView()
             if (coords != null) {
                 val finalLabel = LocationIntentParser.shortenAddressLabel(label) ?: hintLabel ?: "الموقع المستلم"
-                toast("تم استلام اللوكيشن: $finalLabel ✓")
+                toast(if (isExact) "تم تحديد اللوكيشن بدقة: $finalLabel ✓" else "تم تحديد أقرب نقطة للمكان: $finalLabel")
                 startRouteTo(coords, finalLabel)
             } else if (!hintLabel.isNullOrBlank()) {
-                uiScope.launch {
-                    val geo = withContext(Dispatchers.IO) { LocationIntentParser.geocodeInHurghadaOnline(hintLabel) }
-                    if (geo != null) {
-                        toast("تم تحديد الموقع: $hintLabel ✓")
-                        startRouteTo(geo, hintLabel)
-                    } else {
-                        showOfflineSearchDialog(initialQuery = hintLabel, autoRouteIfStrongMatch = true)
-                    }
-                }
+                // NEVER silently geocode a chain name (like "Vodafone") to a random wrong branch!
+                toast("تعذر استخراج الإحداثيات الدقيقة من الرابط — اختار الفرع الصح يدوياً")
+                showOfflineSearchDialog(initialQuery = hintLabel, autoRouteIfStrongMatch = false)
             } else {
-                toast("تعذر فك رابط جوجل — اتأكد من النت أو انسخ الإحداثيات")
+                toast("تعذر فك رابط جوجل بدقة — اتأكد من النت أو انسخ الإحداثيات")
+            }
+        }
+
+        fun tryResolvePlaceId(text: String?) {
+            if (finished || text.isNullOrBlank()) return
+            val ftid = LocationIntentParser.extractFtid(text)
+            val cid = LocationIntentParser.extractCidDecimal(text)
+            val key = "${ftid.orEmpty()}|${cid.orEmpty()}"
+            if ((ftid == null && cid == null) || !queriedFtids.add(key)) return
+            uiScope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    LocationIntentParser.resolvePlaceIdOnline(ftid, cid)
+                }
+                if (!finished && resolved != null) {
+                    complete(resolved, hintLabel, isExact = true)
+                }
             }
         }
 
         fun inspectUrl(u: String?) {
             if (finished || u.isNullOrBlank()) return
-            LocationIntentParser.extractEgyptCoords(u)?.let { complete(it, hintLabel) }
+            latestUrl = u
+            if (bestCameraFallback == null) {
+                bestCameraFallback = LocationIntentParser.extractTightPlaceCameraCoords(u)
+            }
+            // ONLY complete early on an authoritative EXACT pin (!8m2!3d!4d, !3d!4d, q=/query=/ll=/geo: coords)
+            // NEVER lock onto @camera viewport coordinates!
+            LocationIntentParser.extractExactPinFromUrl(u)?.let {
+                complete(it, hintLabel, isExact = true)
+                return
+            }
+            tryResolvePlaceId(u)
+        }
+
+        val domProbeJs = """
+            (function() {
+                var out = {
+                    href: window.location.href || "",
+                    ogImage: "",
+                    canonical: "",
+                    pin: "",
+                    ftid: ""
+                };
+                try {
+                    var og = document.querySelector('meta[property="og:image"]');
+                    if (og) out.ogImage = og.content || "";
+                    var can = document.querySelector('link[rel="canonical"]');
+                    if (can) out.canonical = can.href || "";
+                    var html = document.documentElement ? document.documentElement.innerHTML : "";
+                    var m8 = html.match(/(?:!|%21|\\u0021)8m2(?:!|%21|\\u0021)3d(2\d\.\d{4,})(?:!|%21|\\u0021)4d(3\d\.\d{4,})/i);
+                    if (m8) {
+                        out.pin = "!8m2!3d" + m8[1] + "!4d" + m8[2];
+                    } else {
+                        var m3 = html.match(/(?:!|%21|\\u0021)3d(2\d\.\d{4,})(?:!|%21|\\u0021)4d(3\d\.\d{4,})/i);
+                        if (m3) out.pin = "!3d" + m3[1] + "!4d" + m3[2];
+                    }
+                    var mf = html.match(/(?:ftid=|!1s|%211s|\\u00211s)(0x[0-9a-fA-F]{8,}:0x[0-9a-fA-F]{8,})/i);
+                    if (mf) out.ftid = mf[1];
+                } catch (e) {}
+                return JSON.stringify(out);
+            })();
+        """.trimIndent()
+
+        fun inspectDom(view: WebView?) {
+            if (finished || view == null) return
+            view.evaluateJavascript(domProbeJs) { rawJs ->
+                if (finished || rawJs.isNullOrBlank() || rawJs == "null") return@evaluateJavascript
+                try {
+                    val jsonStr = org.json.JSONTokener(rawJs).nextValue() as? String ?: rawJs
+                    val obj = org.json.JSONObject(jsonStr)
+                    val href = obj.optString("href")
+                    val ogImage = obj.optString("ogImage")
+                    val canonical = obj.optString("canonical")
+                    val pin = obj.optString("pin")
+                    val ftid = obj.optString("ftid")
+
+                    if (pin.isNotEmpty()) {
+                        LocationIntentParser.extractExactPinFromUrl(pin)?.let {
+                            complete(it, hintLabel, isExact = true)
+                            return@evaluateJavascript
+                        }
+                    }
+                    if (href.isNotEmpty()) inspectUrl(href)
+                    if (!finished && canonical.isNotEmpty()) inspectUrl(canonical)
+                    if (!finished && ogImage.isNotEmpty()) {
+                        LocationIntentParser.extractExactPinFromAnyUrlOrHtml(ogImage, latestUrl)?.let {
+                            complete(it, hintLabel, isExact = true)
+                            return@evaluateJavascript
+                        }
+                    }
+                    if (!finished && ftid.isNotEmpty()) {
+                        tryResolvePlaceId("ftid=$ftid")
+                    }
+                } catch (_: Exception) { }
+            }
         }
 
         wv.settings.javaScriptEnabled = true
@@ -994,15 +1100,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, pageUrl: String?) {
                 inspectUrl(pageUrl)
-                if (!finished && view != null) {
-                    view.evaluateJavascript(
-                        "(function(){return window.location.href + ' || ' + document.documentElement.innerHTML.slice(0,250000);})()"
-                    ) { jsRes ->
-                        if (!finished && !jsRes.isNullOrBlank()) {
-                            LocationIntentParser.extractCoordsFromAnyUrlOrHtml(jsRes)?.let { complete(it, hintLabel) }
-                        }
-                    }
-                }
+                inspectDom(view)
             }
         }
 
@@ -1010,14 +1108,20 @@ class MainActivity : AppCompatActivity() {
             override fun run() {
                 if (finished) return
                 inspectUrl(wv.url)
-                wv.evaluateJavascript("window.location.href") { href ->
-                    inspectUrl(href?.trim('"'))
-                }
-                if (!finished) resolverHandler.postDelayed(this, 350L)
+                inspectDom(wv)
+                if (!finished) resolverHandler.postDelayed(this, 450L)
             }
         }
-        resolverHandler.postDelayed(pollRunnable, 400L)
-        resolverHandler.postDelayed({ complete(null, hintLabel) }, 7500L)
+        resolverHandler.postDelayed(pollRunnable, 450L)
+        resolverHandler.postDelayed({
+            // Last resort ONLY if it was a /maps/place/ URL tightly zoomed at building level (>= 17.5z)
+            val fallback = bestCameraFallback ?: LocationIntentParser.extractTightPlaceCameraCoords(latestUrl)
+            if (fallback != null) {
+                complete(fallback, hintLabel, isExact = false)
+            } else {
+                complete(null, hintLabel, isExact = false)
+            }
+        }, 11_000L)
         wv.loadUrl(url)
     }
 
@@ -1337,7 +1441,7 @@ class MainActivity : AppCompatActivity() {
             "💾 تصدير نسخة احتياطية (Backup JSON)",
             "📂 استرجاع نسخة احتياطية (Restore JSON)",
             "📊 عينات الحساس للمرحلة ٢: ${if (calEnabled) "شغال ✓" else "مقفول"}",
-            "ℹ️ حول التطبيق (v2.0.0 • $mapInfo)"
+            "ℹ️ حول التطبيق (v2.0.1 • $mapInfo)"
         )
 
         AlertDialog.Builder(this)
@@ -1367,7 +1471,7 @@ class MainActivity : AppCompatActivity() {
                         prefs.edit().putBoolean(WorkModeService.KEY_CALIBRATION_SENSORS, next).apply()
                         toast(if (next) "شغّال: هيسجل قراءة الحساس مع كل مطب" else "تم إيقاف تسجيل عينات الحساس")
                     }
-                    10 -> toast("خريطة الغردقة v2.0.0 • أوفلاين بالكامل • $mapInfo")
+                    10 -> toast("خريطة الغردقة v2.0.1 • أوفلاين بالكامل • $mapInfo")
                 }
             }
             .show()

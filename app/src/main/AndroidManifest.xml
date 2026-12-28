@@ -61,6 +61,7 @@
                 <data android:scheme="https" android:host="goo.gl" android:pathPrefix="/maps" />
                 <data android:scheme="https" android:host="g.page" />
                 <data android:scheme="https" android:host="share.google" />
+                <data android:scheme="https" android:host="g.co" android:pathPrefix="/maps" />
             </intent-filter>
 
             <intent-filter>
