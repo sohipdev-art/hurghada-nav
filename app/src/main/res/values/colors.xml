@@ -7,6 +7,7 @@
     <color name="accent_amber">#FF9100</color>
     <color name="accent_red">#FF3D57</color>
     <color name="accent_green">#00E676</color>
+    <color name="accent_pothole">#FF2E88</color>
     <color name="text_primary">#F4F7FA</color>
     <color name="text_secondary">#8FA0B2</color>
 </resources>

@@ -64,8 +64,10 @@
     <ListView
         android:id="@+id/lvSearchResults"
         android:layout_width="match_parent"
-        android:layout_height="320dp"
+        android:layout_height="340dp"
         android:layout_marginTop="8dp"
+        android:clipToPadding="false"
         android:divider="#26323D"
-        android:dividerHeight="1dp" />
+        android:dividerHeight="1dp"
+        android:paddingBottom="14dp" />
 </LinearLayout>

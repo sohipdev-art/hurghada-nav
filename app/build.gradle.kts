@@ -11,8 +11,8 @@ android {
         applicationId = "com.hurghadanav.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "2.0.1"
+        versionCode = 12
+        versionName = "3.0.0"
     }
 
     buildTypes {
@@ -26,7 +26,7 @@ android {
     }
 
     androidResources {
-        noCompress += "bin"
+        noCompress += listOf("bin", "m4a")
     }
 
     testOptions {

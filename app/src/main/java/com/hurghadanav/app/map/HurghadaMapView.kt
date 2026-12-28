@@ -38,6 +38,7 @@ class HurghadaMapView @JvmOverloads constructor(
     private var routeBumpIds: HashSet<Long> = HashSet()
     private var avoidedWayIds: Set<Long> = emptySet()
     private var savedPlaces: List<SavedPlace> = emptyList()
+    private var customShortcuts: List<CustomShortcut> = emptyList()
     private var userLoc: LiveLocationState = LiveLocationState()
     private var compassBearingDeg: Float = -1f
     private var destination: LatLon? = null
@@ -133,9 +134,25 @@ class HurghadaMapView @JvmOverloads constructor(
 
     private val paintBumpRouteHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#55FF9100"); style = Paint.Style.FILL }
     private val paintBumpFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF9100"); style = Paint.Style.FILL }
+    private val paintBumpPendingFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#66FF9100"); style = Paint.Style.FILL }
+    private val paintBumpPendingRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFFFB74D")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = DashPathEffect(floatArrayOf(6f, 5f), 0f)
+    }
+    private val paintPotholeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#55FF2E88"); style = Paint.Style.FILL }
+    private val paintPotholeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF2E88"); style = Paint.Style.FILL }
     private val paintBumpRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D1218"); style = Paint.Style.STROKE; strokeWidth = 3f }
     private val paintBumpHump = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#11161C"); style = Paint.Style.FILL }
     private val paintBumpDir = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFD180"); style = Paint.Style.FILL }
+    private val paintShortcutLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#AA00E676")
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        pathEffect = DashPathEffect(floatArrayOf(12f, 9f), 0f)
+    }
 
     private val paintPoiMajorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4FC3F7"); style = Paint.Style.FILL }
     private val paintPoiMinorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#78909C"); style = Paint.Style.FILL }
@@ -285,6 +302,11 @@ class HurghadaMapView @JvmOverloads constructor(
 
     fun setSavedPlaces(list: List<SavedPlace>) {
         savedPlaces = list
+        invalidate()
+    }
+
+    fun setCustomShortcuts(list: List<CustomShortcut>) {
+        customShortcuts = list
         invalidate()
     }
 
@@ -630,6 +652,21 @@ class HurghadaMapView @JvmOverloads constructor(
             }
         }
 
+        // 2b. Personal & Discovered Shortcuts (emerald dashed overlay)
+        if (customShortcuts.isNotEmpty() && pxPerMeter >= 0.30f) {
+            paintShortcutLine.strokeWidth = (4.8f * pxPerMeter).coerceIn(3.5f, 12f)
+            for (sc in customShortcuts) {
+                if (sc.points.size < 2) continue
+                routePath.reset()
+                routePath.moveTo(latLonToWorldScreenX(sc.points[0].lon), latLonToWorldScreenY(sc.points[0].lat, pY))
+                for (i in 1 until sc.points.size) {
+                    routePath.lineTo(latLonToWorldScreenX(sc.points[i].lon), latLonToWorldScreenY(sc.points[i].lat, pY))
+                }
+                paintShortcutLine.alpha = if (sc.confirmed) 185 else 95
+                canvas.drawPath(routePath, paintShortcutLine)
+            }
+        }
+
         // 3. Active navigation route polyline
         val route = activeRoute
         if (route != null && route.points.size >= 2) {
@@ -716,13 +753,14 @@ class HurghadaMapView @JvmOverloads constructor(
             }
         }
 
-        // 8. Speed Bump Markers (highlighted with amber halo if lying on the active route!)
+        // 8. Speed Bump & Deep Pothole Markers (confirmed vs pending "محتمل")
         for (b in bumps) {
             if (b.lat < minLat || b.lat > maxLat || b.lon < minLon || b.lon > maxLon) continue
             val bx = latLonToWorldScreenX(b.lon)
             val by = latLonToWorldScreenY(b.lat, pY)
+            val isPothole = b.hazardType == HazardType.POTHOLE
             if (routeBumpIds.contains(b.id)) {
-                canvas.drawCircle(bx, by, 23f, paintBumpRouteHalo)
+                canvas.drawCircle(bx, by, 23f, if (isPothole) paintPotholeHalo else paintBumpRouteHalo)
             }
             if (b.bearing >= 0f && pxPerMeter >= 1.2f) {
                 canvas.save()
@@ -736,19 +774,36 @@ class HurghadaMapView @JvmOverloads constructor(
                 canvas.drawPath(bumpDirPath, paintBumpDir)
                 canvas.restore()
             }
-            canvas.drawCircle(bx, by, 14f, paintBumpFill)
-            canvas.drawCircle(bx, by, 14f, paintBumpRing)
+            val fill = when {
+                isPothole -> paintPotholeFill
+                b.confirmed -> paintBumpFill
+                else -> paintBumpPendingFill
+            }
+            val ring = if (b.confirmed) paintBumpRing else paintBumpPendingRing
+            canvas.drawCircle(bx, by, 14f, fill)
+            canvas.drawCircle(bx, by, 14f, ring)
             canvas.save()
             canvas.translate(bx, by)
             if (headingUp) canvas.rotate(-mapRot)
             bumpPath.reset()
-            bumpPath.moveTo(-8.5f, 3f)
-            bumpPath.lineTo(-4.5f, 3f)
-            bumpPath.cubicTo(-2.8f, 3f, -2.2f, -4.5f, 0f, -4.5f)
-            bumpPath.cubicTo(2.2f, -4.5f, 2.8f, 3f, 4.5f, 3f)
-            bumpPath.lineTo(8.5f, 3f)
-            bumpPath.lineTo(8.5f, 5.5f)
-            bumpPath.lineTo(-8.5f, 5.5f)
+            if (isPothole) {
+                // Inverted dip icon for potholes
+                bumpPath.moveTo(-8.5f, -3.5f)
+                bumpPath.lineTo(-4.5f, -3.5f)
+                bumpPath.cubicTo(-2.8f, -3.5f, -2.2f, 5f, 0f, 5f)
+                bumpPath.cubicTo(2.2f, 5f, 2.8f, -3.5f, 4.5f, -3.5f)
+                bumpPath.lineTo(8.5f, -3.5f)
+                bumpPath.lineTo(8.5f, -6f)
+                bumpPath.lineTo(-8.5f, -6f)
+            } else {
+                bumpPath.moveTo(-8.5f, 3f)
+                bumpPath.lineTo(-4.5f, 3f)
+                bumpPath.cubicTo(-2.8f, 3f, -2.2f, -4.5f, 0f, -4.5f)
+                bumpPath.cubicTo(2.2f, -4.5f, 2.8f, 3f, 4.5f, 3f)
+                bumpPath.lineTo(8.5f, 3f)
+                bumpPath.lineTo(8.5f, 5.5f)
+                bumpPath.lineTo(-8.5f, 5.5f)
+            }
             bumpPath.close()
             canvas.drawPath(bumpPath, paintBumpHump)
             canvas.restore()

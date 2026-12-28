@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_order_desc"
+    android:notificationTimeout="1200"
+    android:packageNames="com.talabat,com.talabat.rider,com.logistics.rider.talabat,com.deliveryhero.roadrunner,sinet.startup.inDriver,com.indrive,com.didiglobal.passenger,com.sdu.didi.gsui,com.didiglobal.driver" />

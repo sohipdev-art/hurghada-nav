@@ -7,20 +7,53 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.SoundPool
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import com.hurghadanav.app.R
+import com.hurghadanav.app.service.WorkModeService
 import java.io.File
 
 class AlertAudioManager(private val context: Context) {
 
-    enum class AlertKind(val fileKey: String) {
-        BUMP("bump"),
-        RIGHT("right"),
-        LEFT("left"),
-        ARRIVED("arrived"),
-        LOGGED("logged")
+    enum class VoicePack(val prefValue: String, val labelAr: String) {
+        AR_CLONED("ar_cloned", "صوتي (عربي)"),
+        EN_CLONED("en_cloned", "My Voice (English)"),
+        TONES("tones", "نغمات فقط");
+
+        companion object {
+            fun fromPref(raw: String?): VoicePack = when (raw) {
+                "en_cloned" -> EN_CLONED
+                "tones" -> TONES
+                else -> AR_CLONED
+            }
+        }
+    }
+
+    enum class AlertKind(val fileKey: String, val fallbackToneKey: String) {
+        BUMP("bump", "bump"),
+        POTHOLE("pothole", "bump"),
+        RIGHT("right", "right"),
+        SLIGHT_RIGHT("slight_right", "right"),
+        LEFT("left", "left"),
+        SLIGHT_LEFT("slight_left", "left"),
+        UTURN("uturn", "left"),
+        ROUNDABOUT_RIGHT("rb_right", "right"),
+        ROUNDABOUT_LEFT("rb_left", "left"),
+        ROUNDABOUT_STRAIGHT("rb_straight", "right"),
+        ROUNDABOUT_UTURN("rb_uturn", "left"),
+        STRAIGHT("straight", "right"),
+        ARRIVED("arrived", "arrived"),
+        LOGGED("logged", "logged"),
+        POTHOLE_LOGGED("pothole_logged", "logged"),
+        REROUTE("reroute", "left"),
+        SHORTCUT_START("shortcut_start", "logged"),
+        SHORTCUT_SAVED("shortcut_saved", "arrived"),
+        AVOIDED("avoided", "logged"),
+        WORK_START("work_start", "arrived"),
+        WORK_STOP("work_stop", "logged")
     }
 
     private val voiceDir = File(context.filesDir, "voices").apply { mkdirs() }
@@ -41,15 +74,26 @@ class AlertAudioManager(private val context: Context) {
         .setMaxStreams(3)
         .setAudioAttributes(navAudioAttrs)
         .build()
-    private val toneIds = HashMap<AlertKind, Int>()
+    private val toneIds = HashMap<String, Int>()
     private var activePlayer: MediaPlayer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     init {
-        toneIds[AlertKind.BUMP] = soundPool.load(context, R.raw.tone_bump, 1)
-        toneIds[AlertKind.RIGHT] = soundPool.load(context, R.raw.tone_right, 1)
-        toneIds[AlertKind.LEFT] = soundPool.load(context, R.raw.tone_left, 1)
-        toneIds[AlertKind.ARRIVED] = soundPool.load(context, R.raw.tone_arrived, 1)
-        toneIds[AlertKind.LOGGED] = soundPool.load(context, R.raw.tone_logged, 1)
+        toneIds["bump"] = soundPool.load(context, R.raw.tone_bump, 1)
+        toneIds["right"] = soundPool.load(context, R.raw.tone_right, 1)
+        toneIds["left"] = soundPool.load(context, R.raw.tone_left, 1)
+        toneIds["arrived"] = soundPool.load(context, R.raw.tone_arrived, 1)
+        toneIds["logged"] = soundPool.load(context, R.raw.tone_logged, 1)
+    }
+
+    fun getVoicePack(): VoicePack {
+        val prefs = context.getSharedPreferences(WorkModeService.PREFS_NAME, Context.MODE_PRIVATE)
+        return VoicePack.fromPref(prefs.getString(WorkModeService.KEY_VOICE_PACK, VoicePack.AR_CLONED.prefValue))
+    }
+
+    fun setVoicePack(pack: VoicePack) {
+        context.getSharedPreferences(WorkModeService.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(WorkModeService.KEY_VOICE_PACK, pack.prefValue).apply()
     }
 
     fun voiceFileFor(kind: AlertKind): File = File(voiceDir, "${kind.fileKey}.m4a")
@@ -63,67 +107,108 @@ class AlertAudioManager(private val context: Context) {
         AlertKind.values().forEach { voiceFileFor(it).delete() }
     }
 
+    private fun bundledResIdFor(kind: AlertKind, pack: VoicePack): Int {
+        val prefix = when (pack) {
+            VoicePack.AR_CLONED -> "v_ar_"
+            VoicePack.EN_CLONED -> "v_en_"
+            VoicePack.TONES -> return 0
+        }
+        return context.resources.getIdentifier(prefix + kind.fileKey, "raw", context.packageName)
+    }
+
     fun play(kind: AlertKind, vibrate: Boolean = true, soundEnabled: Boolean = true) {
         if (vibrate) {
             when (kind) {
                 AlertKind.BUMP -> vibrateMs(longArrayOf(0, 140, 80, 180))
-                AlertKind.ARRIVED -> vibrateMs(longArrayOf(0, 100, 60, 100))
-                AlertKind.LOGGED -> vibrateMs(longArrayOf(0, 65))
-                else -> vibrateMs(longArrayOf(0, 90))
+                AlertKind.POTHOLE -> vibrateMs(longArrayOf(0, 180, 70, 180, 70, 140))
+                AlertKind.ARRIVED, AlertKind.SHORTCUT_SAVED -> vibrateMs(longArrayOf(0, 100, 60, 100))
+                AlertKind.LOGGED, AlertKind.POTHOLE_LOGGED, AlertKind.SHORTCUT_START -> vibrateMs(longArrayOf(0, 65))
+                else -> vibrateMs(longArrayOf(0, 85))
             }
         }
         if (!soundEnabled) return
 
+        // Priority 1: User's own freshly recorded override (.m4a)
         val customFile = voiceFileFor(kind)
         if (customFile.exists() && customFile.length() > 500L) {
-            try {
-                releaseActivePlayer()
-                requestDuckFocus()
-                val mp = MediaPlayer()
-                activePlayer = mp
-                mp.setAudioAttributes(speechAudioAttrs)
-                mp.setDataSource(customFile.absolutePath)
-                mp.setOnPreparedListener { player ->
-                    if (activePlayer === player) {
-                        try {
-                            player.start()
-                        } catch (_: Exception) {
-                            cleanupPlayer(player)
-                            playBuiltInTone(kind)
-                        }
-                    } else {
-                        try { player.release() } catch (_: Exception) {}
-                    }
-                }
-                mp.setOnCompletionListener { player ->
-                    cleanupPlayer(player)
-                }
-                mp.setOnErrorListener { player, _, _ ->
-                    cleanupPlayer(player)
-                    playBuiltInTone(kind)
-                    true
-                }
-                mp.prepareAsync()
-                return
-            } catch (_: Exception) {
-                releaseActivePlayer()
-            }
+            if (playFileAsync(customFile.absolutePath, kind)) return
         }
 
+        // Priority 2: Bundled cloned user voice pack (Arabic default, or English)
+        val pack = getVoicePack()
+        val resId = bundledResIdFor(kind, pack)
+        if (resId != 0) {
+            if (playRawResAsync(resId, kind)) return
+        }
+
+        // Priority 3: Built-in crisp tones fallback
         playBuiltInTone(kind)
+    }
+
+    private fun playFileAsync(path: String, fallbackKind: AlertKind): Boolean {
+        return try {
+            releaseActivePlayer()
+            requestDuckFocus()
+            val mp = MediaPlayer()
+            activePlayer = mp
+            mp.setAudioAttributes(speechAudioAttrs)
+            mp.setDataSource(path)
+            wireAndPrepare(mp, fallbackKind)
+            true
+        } catch (_: Exception) {
+            releaseActivePlayer()
+            false
+        }
+    }
+
+    private fun playRawResAsync(resId: Int, fallbackKind: AlertKind): Boolean {
+        return try {
+            val afd = context.resources.openRawResourceFd(resId) ?: return false
+            releaseActivePlayer()
+            requestDuckFocus()
+            val mp = MediaPlayer()
+            activePlayer = mp
+            mp.setAudioAttributes(speechAudioAttrs)
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
+            wireAndPrepare(mp, fallbackKind)
+            true
+        } catch (_: Exception) {
+            releaseActivePlayer()
+            false
+        }
+    }
+
+    private fun wireAndPrepare(mp: MediaPlayer, fallbackKind: AlertKind) {
+        mp.setOnPreparedListener { player ->
+            if (activePlayer === player) {
+                try {
+                    player.start()
+                } catch (_: Exception) {
+                    cleanupPlayer(player)
+                    playBuiltInTone(fallbackKind)
+                }
+            } else {
+                try { player.release() } catch (_: Exception) {}
+            }
+        }
+        mp.setOnCompletionListener { player -> cleanupPlayer(player) }
+        mp.setOnErrorListener { player, _, _ ->
+            cleanupPlayer(player)
+            playBuiltInTone(fallbackKind)
+            true
+        }
+        mp.prepareAsync()
     }
 
     private fun playBuiltInTone(kind: AlertKind) {
         requestDuckFocus()
-        toneIds[kind]?.let { sid ->
+        toneIds[kind.fallbackToneKey]?.let { sid ->
             soundPool.play(sid, 1.0f, 1.0f, 1, 0, 1.0f)
         }
-        // Release duck focus shortly after tone completes
-        try {
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                if (activePlayer == null) abandonDuckFocus()
-            }, 900L)
-        } catch (_: Exception) {}
+        mainHandler.postDelayed({
+            if (activePlayer == null) abandonDuckFocus()
+        }, 900L)
     }
 
     private fun requestDuckFocus() {
@@ -135,9 +220,7 @@ class AlertAudioManager(private val context: Context) {
     }
 
     private fun cleanupPlayer(player: MediaPlayer) {
-        if (activePlayer === player) {
-            activePlayer = null
-        }
+        if (activePlayer === player) activePlayer = null
         try { player.release() } catch (_: Exception) {}
         abandonDuckFocus()
     }
@@ -164,6 +247,7 @@ class AlertAudioManager(private val context: Context) {
     }
 
     fun release() {
+        mainHandler.removeCallbacksAndMessages(null)
         releaseActivePlayer()
         abandonDuckFocus()
         soundPool.release()

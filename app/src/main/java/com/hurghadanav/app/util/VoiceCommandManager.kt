@@ -25,7 +25,10 @@ class VoiceCommandManager(
     private val onCancelRouteCommand: () -> Unit,
     private val onSearchDictationPartial: (text: String) -> Unit,
     private val onSearchDictationResult: (text: String) -> Unit,
-    private val onStatusMessage: (String) -> Unit
+    private val onStatusMessage: (String) -> Unit,
+    private val onPotholeCommand: () -> Unit = {},
+    private val onStartShortcutCommand: () -> Unit = {},
+    private val onStopShortcutCommand: () -> Unit = {}
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -170,7 +173,10 @@ class VoiceCommandManager(
             // Map-level voice command handling:
             val norm = GeoMath.normalizeArabic(best)
             when {
+                isPotholeUtterance(norm) -> onPotholeCommand()
                 isBumpUtterance(norm) -> onBumpCommand()
+                isStartShortcutUtterance(norm) -> onStartShortcutCommand()
+                isStopShortcutUtterance(norm) -> onStopShortcutCommand()
                 norm.contains("الغاء الطريق") || norm.contains("الغي الطريق") ||
                     norm.contains("اقفل الطريق") || norm.contains("الغي المسار") ||
                     norm.contains("وقف التوجيه") -> onCancelRouteCommand()
@@ -231,5 +237,25 @@ class VoiceCommandManager(
             norm.contains("مطبات") ||
             norm.contains("سجل مطب") ||
             norm.contains("ضيف مطب")
+    }
+
+    private fun isPotholeUtterance(norm: String): Boolean {
+        return norm == "حفره" || norm == "حفرة" ||
+            norm.contains("سجل حفره") || norm.contains("سجل حفرة") ||
+            norm.contains("ضيف حفره") || norm.contains("ضيف حفرة") ||
+            norm.contains("في حفره") || norm.contains("فيه حفره")
+    }
+
+    private fun isStartShortcutUtterance(norm: String): Boolean {
+        return norm.contains("ابدا اختصار") || norm.contains("ابدأ اختصار") ||
+            norm.contains("سجل اختصار") || norm.contains("بدايه اختصار") ||
+            norm.contains("بداية اختصار")
+    }
+
+    private fun isStopShortcutUtterance(norm: String): Boolean {
+        return norm.contains("اقفل الاختصار") || norm.contains("اقفل اختصار") ||
+            norm.contains("احفظ الاختصار") || norm.contains("خلصت الاختصار") ||
+            norm.contains("انهاء الاختصار") || norm.contains("وقف الاختصار") ||
+            norm == "اقفل" || norm == "احفظ"
     }
 }

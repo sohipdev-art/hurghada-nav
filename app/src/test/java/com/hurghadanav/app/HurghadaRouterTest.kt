@@ -125,4 +125,41 @@ class HurghadaRouterTest {
         assertEquals(1, hits.size)
         assertEquals(1L, hits.first().bump.id)
     }
+
+    @Test
+    fun biasesRouteUsingLearnedEdgeSpeeds() {
+        val map = buildGraph()
+        // West way (101) heavily congested at 10 km/h; east way (102) flowing at 45 km/h
+        val speeds = mapOf(101L to 10f, 102L to 45f)
+        val route = HurghadaRouter.computeRoute(
+            map, 27.2500, 33.8100, 27.2540, 33.8100, "الشمال",
+            emptySet(), edgeSpeeds = speeds
+        )
+        assertNotNull(route)
+        assertTrue(route!!.nodeIndices.contains(2))
+    }
+
+    @Test
+    fun splicesConfirmedShortcutWhenShorter() {
+        val map = buildGraph()
+        val base = HurghadaRouter.computeRoute(map, 27.2500, 33.8100, 27.2540, 33.8100, "الشمال", emptySet())!!
+        val shortcut = com.hurghadanav.app.data.CustomShortcut(
+            id = 7L,
+            name = "اختصار النص",
+            points = listOf(
+                com.hurghadanav.app.data.LatLon(27.2500, 33.8100),
+                com.hurghadanav.app.data.LatLon(27.2520, 33.8100),
+                com.hurghadanav.app.data.LatLon(27.2540, 33.8100)
+            ),
+            distanceM = 445f,
+            timeBucketMask = 0b1111,
+            confirmed = true
+        )
+        val routed = HurghadaRouter.computeRoute(
+            map, 27.2500, 33.8100, 27.2540, 33.8100, "الشمال",
+            emptySet(), customShortcuts = listOf(shortcut), currentTimeBucket = 1
+        )!!
+        assertTrue(routed.totalDistanceM < base.totalDistanceM - 25f)
+        assertTrue(routed.maneuvers.any { it.streetName.contains("اختصارك: اختصار النص") })
+    }
 }

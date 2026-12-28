@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 """
 Fetches high-precision Hurghada road network (6-decimal coords, roundabout flags, oneway lanes),
-Red Sea coastline, districts/neighborhoods, and comprehensive multi-alias POIs (nodes, ways, relations)
-from OpenStreetMap via Overpass API, enriched with verified Hurghada public landmarks.
+Red Sea coastline, islands, districts/neighborhoods, and MAXIMALLY comprehensive multi-alias POIs
+(nodes, ways, relations, brands, shops, healthcare, telecom, fuel, transport, hospitality, food)
+from OpenStreetMap via Overpass API, deduplicated & merged (Arabic+English pairs), and enriched
+with verified Hurghada public landmarks.
 Writes compact gzipped offline asset: app/src/main/assets/hurghada_map.bin
 """
 import gzip
 import json
+import math
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
 from collections import defaultdict, deque
 
-# Full Hurghada corridor: from Sahl Hasheesh south up to northern El Ahyaa
-MIN_LAT, MIN_LON, MAX_LAT, MAX_LON = 26.98, 33.71, 27.36, 33.92
+# Full Hurghada + Sahl Hasheesh + Makadi Bay + El Gouna corridor
+MIN_LAT, MIN_LON, MAX_LAT, MAX_LON = 26.96, 33.66, 27.43, 33.94
 BBOX = f"{MIN_LAT},{MIN_LON},{MAX_LAT},{MAX_LON}"
 COORD_SCALE = 1000000  # 6 decimal places (~11 cm precision)
 
 OVERPASS_MIRRORS = [
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
 ]
 
 ROAD_CLASSES = {
@@ -35,31 +39,88 @@ ROAD_CLASSES = {
     "living_street": 5, "service": 5, "track": 5,
 }
 
-# Verified major Hurghada landmarks checked via Nominatim during cloud build ONLY if missing from OSM dump
+# Verified major Hurghada landmarks checked via Nominatim/Photon ONLY if missing from OSM dump
 KEY_HURGHADA_LANDMARKS = [
     ("مكتبة مصر العامة", "Misr Public Library", "مكتبة", "Misr Public Library Hurghada"),
     ("نادي الغردقة الرياضي", "Hurghada Sporting Club", "نادي", "Hurghada Sporting Club"),
     ("موقف الدهار", "El Dahar Bus Station", "موقف", "Dahar Bus Station Hurghada"),
+    ("موقف جو باص الغردقة", "Go Bus Hurghada", "موقف", "Go Bus Hurghada"),
+    ("موقف هاي جيت", "High Jet Hurghada", "موقف", "High Jet Hurghada"),
     ("مستشفى الغردقة العام", "Hurghada General Hospital", "مستشفى", "Hurghada General Hospital"),
     ("مستشفى البحر الأحمر", "Red Sea Hospital", "مستشفى", "Red Sea Hospital Hurghada"),
     ("مستشفى النيل التخصصي", "El Nile Hospital", "مستشفى", "Nile Hospital Hurghada"),
+    ("مستشفى كليوباترا الغردقة", "Cleopatra Hospital Hurghada", "مستشفى", "Cleopatra Hospital Hurghada"),
+    ("مستشفى المصري الغردقة", "Egyptian Hospital Hurghada", "مستشفى", "Egyptian Hospital Hurghada"),
     ("سينزو مول", "Senzo Mall", "مول", "Senzo Mall Hurghada"),
     ("سيتي سنتر الغردقة", "Hurghada City Center", "مول", "Hurghada City Center"),
+    ("داون تاون الغردقة", "Downtown Hurghada", "مول", "Downtown Hurghada"),
+    ("اسبلانادا مول", "Esplanada Mall", "مول", "Esplanada Mall Hurghada"),
     ("كارفور الغردقة", "Carrefour Hurghada", "سوبر ماركت", "Carrefour Hurghada"),
+    ("سبينيس الغردقة", "Spinneys Hurghada", "سوبر ماركت", "Spinneys Hurghada"),
+    ("خير زمان الغردقة", "Khair Zaman Hurghada", "سوبر ماركت", "Khair Zaman Hurghada"),
+    ("أبو عشرة ماركت", "Abu Ashara Market", "سوبر ماركت", "Abu Ashara Market Hurghada"),
     ("مطار الغردقة الدولي", "Hurghada International Airport", "مطار", "Hurghada International Airport"),
     ("مسجد الميناء الكبير", "Al Mina Mosque", "مسجد", "Al Mina Mosque Hurghada"),
+    ("مسجد الدهار الكبير", "Al Dahar Mosque", "مسجد", "Dahar Mosque Hurghada"),
+    ("كنيسة الأنبا شنودة", "St Shenouda Coptic Church", "كنيسة", "Saint Shenouda Church Hurghada"),
     ("مارينا الغردقة", "Hurghada Marina", "مارينا", "Hurghada Marina"),
     ("سوق الدهار", "El Dahar Market", "سوق", "Dahar Market Hurghada"),
+    ("حلقة السمك الغردقة", "Hurghada Fish Market", "سوق", "Fish Market Hurghada"),
     ("ميدان السقالة", "Sakala Square", "ميدان", "Sakala Square Hurghada"),
     ("ميدان الدهار", "El Dahar Square", "ميدان", "Dahar Square Hurghada"),
+    ("ميدان عبد المنعم رياض", "Abdel Moneim Riad Square", "ميدان", "Abdel Moneim Riad Square Hurghada"),
     ("الممشى السياحي", "El Mamsha Promenade", "معلم", "El Mamsha Hurghada"),
     ("جراند أكواريوم الغردقة", "Hurghada Grand Aquarium", "معلم", "Hurghada Grand Aquarium"),
+    ("متحف الغردقة", "Hurghada Museum", "معلم", "Hurghada Museum"),
+    ("مجمع المحاكم بالغردقة", "Hurghada Court Complex", "محكمة", "Hurghada Court"),
+    ("مديرية أمن البحر الأحمر", "Red Sea Security Directorate", "شرطة", "Red Sea Security Directorate Hurghada"),
+    ("مكتب بريد الغردقة", "Hurghada Main Post Office", "بريد", "Hurghada Post Office"),
+    ("ديوان عام محافظة البحر الأحمر", "Red Sea Governorate", "مبنى حكومي", "Red Sea Governorate Hurghada"),
+    ("فودافون طريق النصر", "Vodafone El Nasr", "اتصالات", "Vodafone El Nasr Hurghada"),
+    ("مدينة الجونة", "El Gouna", "منطقة", "El Gouna Hurghada"),
+    ("سهل حشيش", "Sahl Hasheesh", "منطقة", "Sahl Hasheesh Hurghada"),
+    ("مكادي باي", "Makadi Bay", "منطقة", "Makadi Bay Hurghada"),
+    ("القرية السياحية مبارك 2", "Mubarak 2", "منطقة", "Mubarak 2 Hurghada"),
+    ("مبارك 6", "Mubarak 6", "منطقة", "Mubarak 6 Hurghada"),
+    ("مبارك 7", "Mubarak 7", "منطقة", "Mubarak 7 Hurghada"),
+    ("مبارك 11", "Mubarak 11", "منطقة", "Mubarak 11 Hurghada"),
+    ("الكوثر", "El Kawther", "منطقة", "El Kawther Hurghada"),
+    ("الهضبة", "El Hadaba", "منطقة", "El Hadaba Hurghada"),
+    ("الأحياء", "El Ahyaa", "منطقة", "El Ahyaa Hurghada"),
+    ("إنتركونتيننتال الغردقة", "InterContinental Hurghada", "فندق", "InterContinental Hurghada"),
+    ("الوفاء والأمل", "Al Wafa and Al Amal", "منطقة", "Wafa Hurghada"),
+    ("بنزينة شيل أوت الغردقة", "ChillOut Gas Station Hurghada", "بنزينة", "ChillOut Hurghada"),
+    ("بنزينة وطنية الغردقة", "Wataniya Gas Station Hurghada", "بنزينة", "Wataniya Hurghada"),
+    ("صيدلية العزبي الغردقة", "El Ezaby Pharmacy Hurghada", "صيدلية", "El Ezaby Pharmacy Hurghada"),
 ]
+
+# Extra direct verified coords for well-known Hurghada spots that Overpass/Nominatim sometimes omit
+VERIFIED_STATIC_POIS = [
+    (27.244909, 33.826248, "فودافون طريق النصر", "Vodafone El Nasr", "اتصالات", 1, "فودافون|vodafone|النصر|nasr|خطوط|كاش"),
+]
+
+def normalize_key(s: str) -> str:
+    s = (s or "").lower().strip()
+    trans = str.maketrans({
+        "أ": "ا", "إ": "ا", "آ": "ا",
+        "ة": "ه", "ى": "ي", "ئ": "ي", "ؤ": "و",
+        "ء": "", "ـ": "",
+    })
+    s = s.translate(trans)
+    s = re.sub(r"[\u064B-\u0652]", "", s)
+    s = re.sub(r"[-_/,.()|]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    dy = (lat2 - lat1) * 111132.0
+    dx = (lon2 - lon1) * 111320.0 * 0.8894
+    return math.hypot(dx, dy)
 
 def query_overpass(ql_query: str, label: str) -> dict:
     data = urllib.parse.urlencode({"data": ql_query}).encode("utf-8")
     last_err = None
-    for attempt in range(3):
+    for attempt in range(4):
         for url in OVERPASS_MIRRORS:
             try:
                 print(f"[{label}] Querying {url} (attempt {attempt + 1})...", flush=True)
@@ -67,11 +128,11 @@ def query_overpass(ql_query: str, label: str) -> dict:
                     url,
                     data=data,
                     headers={
-                        "User-Agent": "HurghadaNavMVP-Builder/1.7 (personal offline map)",
+                        "User-Agent": "HurghadaNav-Builder/3.0 (personal offline map)",
                         "Accept": "application/json",
                     },
                 )
-                with urllib.request.urlopen(req, timeout=150) as resp:
+                with urllib.request.urlopen(req, timeout=160) as resp:
                     raw = resp.read().decode("utf-8")
                     parsed = json.loads(raw)
                     elements = parsed.get("elements", [])
@@ -81,7 +142,7 @@ def query_overpass(ql_query: str, label: str) -> dict:
             except Exception as e:
                 print(f"[{label}] Mirror {url} failed: {e}", flush=True)
                 last_err = e
-        time.sleep(4)
+        time.sleep(3)
     raise RuntimeError(f"Failed to fetch {label} from all Overpass mirrors: {last_err}")
 
 def nominatim_lookup_hurghada(query: str):
@@ -96,7 +157,7 @@ def nominatim_lookup_hurghada(query: str):
         })
         req = urllib.request.Request(
             f"https://nominatim.openstreetmap.org/search?{q}",
-            headers={"User-Agent": "HurghadaNavMVP-Builder/1.7 (personal offline map)"},
+            headers={"User-Agent": "HurghadaNav-Builder/3.0 (personal offline map)"},
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             arr = json.loads(resp.read().decode("utf-8"))
@@ -188,14 +249,17 @@ def stitch_coastlines(coast_raw: dict):
             sea_lines.append(pts)
 
     sea_lines.sort(key=len, reverse=True)
-    return sea_lines[:4], islands[:15]
+    return sea_lines[:6], islands[:20]
 
 def collect_aliases(tags: dict, extra_arabic_hint: str = ""):
     name_ar = tags.get("name:ar", "").strip()
     name_en = tags.get("name:en", "").strip()
     name_def = tags.get("name", "").strip()
-    brand = (tags.get("brand:ar") or tags.get("brand") or tags.get("operator") or "").strip()
-    primary = name_ar or name_def or name_en or brand
+    brand_ar = tags.get("brand:ar", "").strip()
+    brand = (brand_ar or tags.get("brand") or tags.get("operator:ar") or tags.get("operator") or "").strip()
+    housename = tags.get("addr:housename", "").strip()
+
+    primary = name_ar or name_def or name_en or brand or housename
     if not primary:
         return "", "", ""
 
@@ -204,11 +268,14 @@ def collect_aliases(tags: dict, extra_arabic_hint: str = ""):
         secondary = name_en
     elif name_def and name_def.lower() != primary.lower():
         secondary = name_def
+    elif brand and brand.lower() != primary.lower():
+        secondary = brand
 
     alias_keys = (
-        "name", "name:ar", "name:en", "int_name", "alt_name", "alt_name:ar", "alt_name:en",
-        "short_name", "short_name:ar", "old_name", "official_name", "brand", "brand:ar", "brand:en",
-        "operator", "operator:ar", "addr:street", "addr:place"
+        "name", "name:ar", "name:en", "name:ru", "name:de", "int_name", "alt_name",
+        "alt_name:ar", "alt_name:en", "short_name", "short_name:ar", "old_name",
+        "official_name", "brand", "brand:ar", "brand:en", "operator", "operator:ar",
+        "addr:housename", "addr:street", "addr:place", "addr:neighbourhood", "addr:suburb",
     )
     seen = {primary.lower()}
     if secondary:
@@ -225,11 +292,11 @@ def collect_aliases(tags: dict, extra_arabic_hint: str = ""):
                 extras.append(p)
     if extra_arabic_hint and extra_arabic_hint.lower() not in seen:
         extras.append(extra_arabic_hint)
-    return primary, secondary, "|".join(extras[:7])
+    return primary, secondary, "|".join(extras[:10])
 
 def main():
     roads_query = f"""
-    [out:json][timeout:150];
+    [out:json][timeout:160];
     (
       way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service|track)$"]({BBOX});
     );
@@ -237,31 +304,44 @@ def main():
     out body;
     """
 
-    # Split POI fetches into 2 fast queries so Overpass NEVER times out and we capture EVERY mapped place in Hurghada!
+    # Comprehensive multi-pass POI queries capturing named places, brands, operators, unnamed essentials,
+    # shops, clinics, pharmacies, fuel, telecom, ATMs, hotels, food, bus stops, and buildings!
     poi_nodes_query = f"""
-    [out:json][timeout:90];
+    [out:json][timeout:120];
     (
       node["name"]({BBOX});
       node["name:ar"]({BBOX});
       node["name:en"]({BBOX});
       node["brand"]({BBOX});
+      node["operator"]["amenity"]({BBOX});
+      node["addr:housename"]({BBOX});
+      node["amenity"~"^(hospital|clinic|pharmacy|doctors|dentist|fuel|bank|atm|post_office|police|bus_station|ferry_terminal|school|college|university|kindergarten|mosque|place_of_worship|marketplace|library|courthouse|townhall|fire_station|car_rental|taxi|veterinary|bureau_de_change|charging_station|community_centre|arts_centre|cinema|theatre|parking)$"]({BBOX});
+      node["shop"~"^(supermarket|mall|department_store|convenience|bakery|butcher|mobile_phone|telecommunication|electronics|hardware|car_repair|motorcycle|motorcycle_repair|tyres|optician|beauty|hairdresser|laundry|greengrocer|seafood|spices|books|stationery|clothes|shoes|gift|jewelry|florist|confectionery|travel_agency|alcohol|kiosk)$"]({BBOX});
+      node["tourism"~"^(hotel|resort|guest_house|hostel|apartment|attraction|museum|gallery|viewpoint|aquarium|theme_park|information)$"]({BBOX});
+      node["highway"="bus_stop"]["name"]({BBOX});
     );
     out body;
     """
 
     poi_areas_query = f"""
-    [out:json][timeout:110];
+    [out:json][timeout:130];
     (
       way["name"][!"highway"]({BBOX});
       way["name:ar"][!"highway"]({BBOX});
       way["name:en"][!"highway"]({BBOX});
+      way["brand"][!"highway"]({BBOX});
+      way["addr:housename"]({BBOX});
+      way["amenity"~"^(hospital|clinic|pharmacy|fuel|bank|post_office|police|bus_station|school|college|university|place_of_worship|marketplace|library|courthouse|townhall|fire_station|parking)$"]({BBOX});
+      way["shop"~"^(supermarket|mall|department_store)$"]({BBOX});
+      way["tourism"~"^(hotel|resort|attraction|museum|aquarium|theme_park)$"]({BBOX});
       relation["name"][!"route"][!"boundary"]({BBOX});
+      relation["name:ar"][!"route"][!"boundary"]({BBOX});
     );
     out center;
     """
 
     coast_query = f"""
-    [out:json][timeout:60];
+    [out:json][timeout:70];
     (
       way["natural"="coastline"]({BBOX});
     );
@@ -272,21 +352,18 @@ def main():
     roads_raw = query_overpass(roads_query, "roads")
 
     poi_elements = []
-    try:
-        poi_elements.extend(query_overpass(poi_nodes_query, "poi-nodes").get("elements", []))
-    except Exception as e:
-        print(f"[poi-nodes] Warning: {e}", flush=True)
-    try:
-        poi_elements.extend(query_overpass(poi_areas_query, "poi-areas").get("elements", []))
-    except Exception as e:
-        print(f"[poi-areas] Warning: {e}", flush=True)
+    for q, lbl in [(poi_nodes_query, "poi-nodes"), (poi_areas_query, "poi-areas")]:
+        try:
+            poi_elements.extend(query_overpass(q, lbl).get("elements", []))
+        except Exception as e:
+            print(f"[{lbl}] Warning: {e}", flush=True)
 
     try:
         coast_raw = query_overpass(coast_query, "coastline")
         sea_lines, islands = stitch_coastlines(coast_raw)
-        print(f"[coastline] Stitched {len(sea_lines)} main coast chains, {len(islands)} islands", flush=True)
+        print(f"[coastline] Stitched {len(sea_lines)} coast chains, {len(islands)} islands", flush=True)
     except Exception as e:
-        print(f"[coastline] Warning: coastline query failed ({e}), skipping water layer.", flush=True)
+        print(f"[coastline] Warning: {e}", flush=True)
         sea_lines, islands = [], []
 
     osm_nodes = {}
@@ -308,12 +385,10 @@ def main():
                 continue
             if tags.get("narrow") == "yes":
                 continue
-            # Exclude alleys, driveways, parking aisles, stairs, and unpaved desert/back-alley tracks
             if hw == "service" and tags.get("service") in ("parking_aisle", "driveway", "alley", "emergency_access"):
                 continue
             if hw == "track" and tags.get("surface") not in ("asphalt", "paved", "concrete") and tags.get("motor_vehicle") != "yes":
                 continue
-            # Skip ultra-narrow walkways (< 2.3m wide) that motorcycles cannot safely ride
             raw_w = tags.get("width", "").split(";")[0].replace("~", "").replace("m", "").strip()
             try:
                 if raw_w and float(raw_w) < 2.3:
@@ -327,7 +402,7 @@ def main():
 
     print(f"Filtered ways: {len(osm_ways)}, total raw nodes: {len(osm_nodes)}", flush=True)
     if len(osm_ways) < 200:
-        raise RuntimeError(f"Too few Hurghada roads downloaded ({len(osm_ways)}). Aborting build.")
+        raise RuntimeError(f"Too few Hurghada roads downloaded ({len(osm_ways)}). Aborting.")
 
     adj = defaultdict(set)
     for _, _, nds in osm_ways:
@@ -354,7 +429,7 @@ def main():
         if len(comp) > len(largest_comp):
             largest_comp = comp
 
-    print(f"Main connected Hurghada road component: {len(largest_comp)} nodes", flush=True)
+    print(f"Main connected road component: {len(largest_comp)} nodes", flush=True)
 
     node_id_to_idx = {}
     nodes_flat = []
@@ -411,7 +486,6 @@ def main():
 
         display_name, secondary_name, alias_str = collect_aliases(tags)
         n_idx = get_name_idx(display_name)
-
         mapped_nodes = [get_node_idx(n) for n in nds]
         ways_compact.append([int(way_id), rclass, oneway, n_idx, flags] + mapped_nodes)
 
@@ -430,37 +504,50 @@ def main():
                 alias_str,
             ]
 
-    pois_list = []
-    districts_list = []
-    seen_pois = set()
-    seen_districts = set()
-    all_poi_names_lower = set()
-
     cat_map = {
         "hotel": ("فندق", 1), "resort": ("منتجع", 1), "guest_house": ("فندق", 2), "hostel": ("فندق", 2), "apartment": ("فندق", 2),
-        "hospital": ("مستشفى", 1), "clinic": ("عيادة", 2), "pharmacy": ("صيدلية", 2), "doctors": ("عيادة", 2), "dentist": ("عيادة", 2),
+        "hospital": ("مستشفى", 1), "clinic": ("عيادة", 2), "pharmacy": ("صيدلية", 1), "doctors": ("عيادة", 2), "dentist": ("عيادة", 2), "veterinary": ("بيطري", 3),
         "library": ("مكتبة", 1), "community_centre": ("مركز ثقافي", 1), "arts_centre": ("مركز ثقافي", 1),
-        "sports_centre": ("نادي", 1), "stadium": ("نادي", 1), "fitness_centre": ("جيم", 2), "pitch": ("ملعب", 2),
-        "fuel": ("بنزينة", 1), "bank": ("بنك", 2), "atm": ("ATM", 3), "post_office": ("بريد", 2),
-        "restaurant": ("مطعم", 2), "cafe": ("كافيه", 2), "fast_food": ("مطعم", 2), "bakery": ("مخبز", 2),
-        "mall": ("مول", 1), "supermarket": ("سوبر ماركت", 2), "department_store": ("مول", 1), "convenience": ("ماركت", 3),
+        "sports_centre": ("نادي", 1), "stadium": ("نادي", 1), "fitness_centre": ("جيم", 2), "pitch": ("ملعب", 2), "swimming_pool": ("حمام سباحة", 3),
+        "fuel": ("بنزينة", 1), "charging_station": ("شحن كهرباء", 2), "bank": ("بنك", 2), "atm": ("ATM", 2), "bureau_de_change": ("صرافة", 2), "post_office": ("بريد", 1),
+        "restaurant": ("مطعم", 2), "cafe": ("كافيه", 2), "fast_food": ("مطعم", 2), "bakery": ("مخبز", 2), "ice_cream": ("آيس كريم", 3), "bar": ("بار", 3), "nightclub": ("سهر", 3),
+        "mall": ("مول", 1), "supermarket": ("سوبر ماركت", 1), "department_store": ("مول", 1), "convenience": ("ماركت", 2), "kiosk": ("كشك", 3),
+        "butcher": ("جزار", 3), "greengrocer": ("خضار", 3), "seafood": ("سمك", 2), "spices": ("عطارة", 3), "confectionery": ("حلواني", 2), "florist": ("ورد", 3),
+        "mobile_phone": ("اتصالات", 2), "telecommunication": ("اتصالات", 2), "electronics": ("إلكترونيات", 2), "hardware": ("حدايد وبويات", 3),
+        "car_repair": ("ميكانيكي", 2), "motorcycle": ("موتوسيكلات", 1), "motorcycle_repair": ("ميكانيكي موتوسيكل", 1), "tyres": ("كاوتش", 2), "car_rental": ("تأجير سيارات", 2),
+        "laundry": ("دراي كلين", 3), "hairdresser": ("حلاق", 3), "beauty": ("كوافير", 3), "optician": ("نظارات", 3),
+        "clothes": ("ملابس", 3), "shoes": ("أحذية", 3), "gift": ("هدايا", 3), "jewelry": ("مجوهرات", 3), "books": ("مكتبة", 2), "stationery": ("مكتبة", 2),
+        "travel_agency": ("سياحة", 3), "dive_centre": ("غطس", 2), "diving_centre": ("غطس", 2),
         "mosque": ("مسجد", 1), "place_of_worship": ("مسجد", 1), "church": ("كنيسة", 1),
         "school": ("مدرسة", 2), "college": ("كلية", 2), "university": ("جامعة", 1), "kindergarten": ("حضانة", 2),
-        "police": ("شرطة", 1), "townhall": ("مبنى حكومي", 1), "courthouse": ("محكمة", 1), "government": ("مبنى حكومي", 1),
-        "bus_station": ("موقف", 1), "station": ("موقف", 1), "ferry_terminal": ("ميناء", 1), "aerodrome": ("مطار", 1),
-        "beach": ("شاطئ", 1), "marina": ("مارينا", 1), "attraction": ("معلم", 1), "aquarium": ("معلم", 1), "park": ("حديقة", 2),
+        "police": ("شرطة", 1), "fire_station": ("مطافي", 1), "townhall": ("مبنى حكومي", 1), "courthouse": ("محكمة", 1), "government": ("مبنى حكومي", 1),
+        "bus_station": ("موقف", 1), "bus_stop": ("محطة باص", 2), "station": ("موقف", 1), "ferry_terminal": ("ميناء", 1), "aerodrome": ("مطار", 1), "taxi": ("تاكسي", 2), "parking": ("جراج", 2),
+        "beach": ("شاطئ", 1), "marina": ("مارينا", 1), "attraction": ("معلم", 1), "museum": ("متحف", 1), "gallery": ("معرض", 2), "viewpoint": ("مطل", 2), "aquarium": ("معلم", 1), "theme_park": ("أكوا بارك", 1), "water_park": ("أكوا بارك", 1), "cinema": ("سينما", 1), "theatre": ("مسرح", 2), "park": ("حديقة", 2),
         "square": ("ميدان", 1), "marketplace": ("سوق", 1), "commercial": ("تجاري", 2), "residential": ("كمبوند", 2),
     }
 
     district_places = {"suburb", "neighbourhood", "quarter", "district", "town", "city", "locality", "village"}
 
+    raw_pois = []
+    districts_list = []
+    seen_districts = set()
+    seen_elem_ids = set()
+
     for el in poi_elements:
+        eid = (el.get("type"), el.get("id"))
+        if eid in seen_elem_ids:
+            continue
+        seen_elem_ids.add(eid)
+
         tags = el.get("tags", {})
         if "lat" in el and "lon" in el:
             lat, lon = el["lat"], el["lon"]
         elif "center" in el:
             lat, lon = el["center"]["lat"], el["center"]["lon"]
         else:
+            continue
+
+        if not (MIN_LAT <= lat <= MAX_LAT and MIN_LON <= lon <= MAX_LON):
             continue
 
         place_tag = tags.get("place", "")
@@ -472,6 +559,8 @@ def main():
             or tags.get("aeroway")
             or tags.get("office")
             or tags.get("healthcare")
+            or tags.get("craft")
+            or tags.get("highway")
             or tags.get("building")
             or tags.get("landuse")
             or ""
@@ -486,12 +575,19 @@ def main():
 
         arabic_hint = cat if cat not in ("مكان", "شارع") else ""
         primary, secondary, alias_str = collect_aliases(tags, extra_arabic_hint=arabic_hint)
-        if not primary or len(primary) < 2:
+        if not primary:
+            # Unnamed essential POI (fuel/pharmacy/ATM/hospital/bus_stop/etc.) -> keep only if notable category!
+            if raw_cat in ("fuel", "pharmacy", "hospital", "atm", "bank", "post_office", "police", "bus_station", "mosque", "church", "supermarket", "marketplace", "motorcycle_repair"):
+                primary = cat
+                alias_str = raw_cat
+            else:
+                continue
+        if len(primary) < 2:
             continue
 
         if place_tag in district_places:
-            dkey = primary.lower()
-            if dkey not in seen_districts:
+            dkey = normalize_key(primary)
+            if dkey and dkey not in seen_districts:
                 seen_districts.add(dkey)
                 districts_list.append([int(round(lat * COORD_SCALE)), int(round(lon * COORD_SCALE)), primary])
         else:
@@ -499,19 +595,14 @@ def main():
             if any(k in low_all for k in (
                 "مكتبة", "مكتبه", "نادي", "موقف", "فندق", "مستشفى", "مستشفي", "مول", "ميدان", "مسجد",
                 "مارينا", "مطار", "بنزينة", "بنزينه", "سوق", "شاطئ", "قرية", "قريه", "كمبوند", "كنيسة",
+                "صيدلية", "صيدليه", "سوبر ماركت", "فودافون", "اورنج", "اتصالات", "بريد", "محكمة",
                 "library", "club", "hotel", "resort", "mall", "hospital", "station", "marina",
-                "airport", "mosque", "church", "square", "plaza", "carrefour", "senzo", "hilton", "sheraton"
+                "airport", "mosque", "church", "square", "plaza", "carrefour", "senzo", "hilton",
+                "sheraton", "vodafone", "orange", "etisalat", "spinneys", "pharmacy", "total", "mobil"
             )):
-                prio = 1
+                prio = min(prio, 1)
 
-        key = (primary.lower(), round(lat, 3), round(lon, 3))
-        if key in seen_pois:
-            continue
-        seen_pois.add(key)
-        all_poi_names_lower.add(primary.lower())
-        if secondary:
-            all_poi_names_lower.add(secondary.lower())
-        pois_list.append([
+        raw_pois.append([
             int(round(lat * COORD_SCALE)),
             int(round(lon * COORD_SCALE)),
             primary,
@@ -521,19 +612,92 @@ def main():
             alias_str,
         ])
 
-    # Cloud-verified enrichment for famous Hurghada landmarks if missing from OSM dump
+    # Smart Arabic+English & proximity deduplication (merges e.g. "فندق كناري الغردقه" + "Canary hotel" within 110m!)
+    def has_arabic(s: str) -> bool:
+        return any("\u0600" <= ch <= "\u06FF" for ch in s)
+
+    pois_grid = defaultdict(list)
+    pois_list = []
+
+    def poi_cell(lat, lon):
+        return (int(math.floor(lat / 0.0012)), int(math.floor(lon / 0.0012)))
+
+    def tokens_for(item):
+        all_txt = f"{item[2]} {item[3]} {item[6]}".replace("|", " ")
+        nk = normalize_key(all_txt)
+        stop = {"al", "el", "the", "hotel", "resort", "hurghada", "غردقه", "الغردقه", "فندق", "منتجع", "شارع", "street", "road", "st", "mall", "مول", "مسجد", "mosque", "ماركت", "market", "مكان"}
+        toks = {t for t in nk.split() if len(t) >= 3 and t not in stop}
+        return nk, toks
+
+    # Sort so Arabic-named & higher-priority entries come first
+    raw_pois.sort(key=lambda p: (p[5], 0 if has_arabic(p[2]) else 1, -len(p[3]), -len(p[6])))
+
+    merged_count = 0
+    for p in raw_pois:
+        lat, lon = p[0] / COORD_SCALE, p[1] / COORD_SCALE
+        p_norm, p_toks = tokens_for(p)
+        p_p2_norm = normalize_key(p[2])
+        p_cat = p[4]
+
+        cy, cx = poi_cell(lat, lon)
+        dup_target = None
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for existing in pois_grid.get((cy + dy, cx + dx), ()):
+                    elat, elon = existing[0] / COORD_SCALE, existing[1] / COORD_SCALE
+                    d = haversine_m(lat, lon, elat, elon)
+                    if d > 110:
+                        continue
+                    e_p2_norm = normalize_key(existing[2])
+                    e_s_norm = normalize_key(existing[3])
+                    e_all_norm, e_toks = tokens_for(existing)
+                    exact_same = (d < 90 and (p_p2_norm == e_p2_norm or (e_s_norm and p_p2_norm == e_s_norm) or (p_p2_norm in e_all_norm and len(p_p2_norm) >= 5)))
+                    same_cat_overlap = (d < 90 and existing[4] == p_cat and p_toks and e_toks and len(p_toks & e_toks) >= 1 and p_cat in ("فندق", "منتجع", "مول", "مستشفى", "مسجد", "كنيسة", "بنزينة", "موقف", "سوبر ماركت", "صيدلية", "بنك", "مارينا", "بريد"))
+                    if exact_same or same_cat_overlap:
+                        dup_target = existing
+                        break
+                if dup_target is not None:
+                    break
+            if dup_target is not None:
+                break
+
+        if dup_target is not None:
+            merged_count += 1
+            # Merge missing English subtitle & extra aliases
+            if not dup_target[3] and p[2].lower() != dup_target[2].lower():
+                dup_target[3] = p[2]
+            existing_aliases = {x.lower() for x in ([dup_target[2], dup_target[3]] + dup_target[6].split("|")) if x}
+            extras = [x for x in ([p[2], p[3]] + p[6].split("|")) if x and x.lower() not in existing_aliases]
+            if extras:
+                combined = [x for x in dup_target[6].split("|") if x] + extras
+                dup_target[6] = "|".join(combined[:12])
+            dup_target[5] = min(dup_target[5], p[5])
+        else:
+            pois_list.append(p)
+            pois_grid[(cy, cx)].append(p)
+
+    print(f"POIs after smart Arabic+English dedup: {len(pois_list)} (merged {merged_count} duplicates)", flush=True)
+
+    # Static verified Hurghada essentials
+    all_poi_names_norm = {normalize_key(f"{p[2]} {p[3]} {p[6]}") for p in pois_list}
+    for slat, slon, ar_n, en_n, cat, prio, aliases in VERIFIED_STATIC_POIS:
+        if any(haversine_m(slat, slon, p[0] / COORD_SCALE, p[1] / COORD_SCALE) < 55 and ("vodafone" in p[2].lower() or "فودافون" in p[2]) for p in pois_list):
+            continue
+        pois_list.append([int(round(slat * COORD_SCALE)), int(round(slon * COORD_SCALE)), ar_n, en_n, cat, prio, aliases])
+        all_poi_names_norm.add(normalize_key(f"{ar_n} {en_n}"))
+
+    # Verified Nominatim enrichment for famous Hurghada landmarks if missing
+    added_nom = 0
     for ar_name, en_name, cat, nom_q in KEY_HURGHADA_LANDMARKS:
-        already = any(
-            ar_name.lower() in n or en_name.lower() in n
-            for n in all_poi_names_lower
-        )
-        if already:
+        ar_k = normalize_key(ar_name)
+        en_k = normalize_key(en_name)
+        if any((ar_k and ar_k in n) or (en_k and en_k in n) for n in all_poi_names_norm):
             continue
         res = nominatim_lookup_hurghada(nom_q)
-        time.sleep(1.1)  # Respect Nominatim rate limit
+        time.sleep(1.05)
         if res is not None:
             lat, lon = res
-            print(f"[enrichment] Added verified landmark: {ar_name} ({en_name}) @ {lat:.5f},{lon:.5f}", flush=True)
+            print(f"[enrichment] Added: {ar_name} ({en_name}) @ {lat:.5f},{lon:.5f}", flush=True)
             pois_list.append([
                 int(round(lat * COORD_SCALE)),
                 int(round(lon * COORD_SCALE)),
@@ -543,11 +707,15 @@ def main():
                 1,
                 f"{en_name}|{cat}",
             ])
+            all_poi_names_norm.add(normalize_key(f"{ar_name} {en_name}"))
+            added_nom += 1
 
+    # Add street & roundabout entries (skip exact dupes)
+    seen_street_keys = {(normalize_key(p[2]), round(p[0] / COORD_SCALE, 3), round(p[1] / COORD_SCALE, 3)) for p in pois_list}
     for sp in street_pois.values():
-        key = (sp[2].lower(), round(sp[0] / COORD_SCALE, 3), round(sp[1] / COORD_SCALE, 3))
-        if key not in seen_pois:
-            seen_pois.add(key)
+        key = (normalize_key(sp[2]), round(sp[0] / COORD_SCALE, 3), round(sp[1] / COORD_SCALE, 3))
+        if key not in seen_street_keys:
+            seen_street_keys.add(key)
             pois_list.append(sp)
 
     payload = {
@@ -582,7 +750,8 @@ def main():
     gz_size = os.path.getsize(out_path)
     print(
         f"SUCCESS! Wrote {out_path}: {len(node_id_to_idx)} nodes, {len(ways_compact)} ways, "
-        f"{len(pois_list)} POIs, {len(districts_list)} districts | Raw={len(raw_bytes)/1024:.1f} KB -> BIN={gz_size/1024:.1f} KB",
+        f"{len(pois_list)} POIs (+{added_nom} enriched, -{merged_count} merged dupes), "
+        f"{len(districts_list)} districts | Raw={len(raw_bytes)/1024:.1f} KB -> BIN={gz_size/1024:.1f} KB",
         flush=True,
     )
 

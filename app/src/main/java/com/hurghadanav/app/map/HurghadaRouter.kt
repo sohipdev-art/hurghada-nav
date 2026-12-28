@@ -1,5 +1,6 @@
 package com.hurghadanav.app.map
 
+import com.hurghadanav.app.data.CustomShortcut
 import com.hurghadanav.app.data.LatLon
 import com.hurghadanav.app.data.NavRoute
 import com.hurghadanav.app.data.RouteBumpHit
@@ -40,16 +41,26 @@ object HurghadaRouter {
         destinationName: String,
         avoidedWayIds: Set<Long>,
         startBearing: Float = -1f,
-        hasReliableHeading: Boolean = false
+        hasReliableHeading: Boolean = false,
+        edgeSpeeds: Map<Long, Float> = emptyMap(),
+        customShortcuts: List<CustomShortcut> = emptyList(),
+        currentTimeBucket: Int = -1
     ): NavRoute? {
-        runAStar(
+        val baseRoute = runAStar(
             map, startLat, startLon, endLat, endLon, destinationName,
-            avoidedWayIds, startBearing, hasReliableHeading, allowWrongWayFallback = false
-        )?.let { return it }
+            avoidedWayIds, startBearing, hasReliableHeading, allowWrongWayFallback = false,
+            edgeSpeeds = edgeSpeeds
+        ) ?: runAStar(
+            map, startLat, startLon, endLat, endLon, destinationName,
+            avoidedWayIds, startBearing, hasReliableHeading, allowWrongWayFallback = true,
+            edgeSpeeds = edgeSpeeds
+        ) ?: return null
 
-        return runAStar(
-            map, startLat, startLon, endLat, endLon, destinationName,
-            avoidedWayIds, startBearing, hasReliableHeading, allowWrongWayFallback = true
+        if (customShortcuts.isEmpty()) return baseRoute
+        return maybeApplyShortcutBypass(
+            map, baseRoute, startLat, startLon, endLat, endLon,
+            destinationName, avoidedWayIds, startBearing, hasReliableHeading,
+            edgeSpeeds, customShortcuts, currentTimeBucket
         )
     }
 
@@ -188,7 +199,8 @@ object HurghadaRouter {
         avoidedWayIds: Set<Long>,
         startBearing: Float,
         hasReliableHeading: Boolean,
-        allowWrongWayFallback: Boolean
+        allowWrongWayFallback: Boolean,
+        edgeSpeeds: Map<Long, Float> = emptyMap()
     ): NavRoute? {
         val seeds = findStartSeeds(map, startLat, startLon, startBearing, hasReliableHeading, allowWrongWayFallback)
         val endTargets = findBestEndTargets(map, endLat, endLon)
@@ -254,7 +266,7 @@ object HurghadaRouter {
                 if (!isWrong || allowWrongWayFallback) {
                     val v = map.edgeTo[e]
                     if (!closed[v]) {
-                        var mult = edgeMultiplier(map.edgeClass[e], map.edgeWayId[e], avoidedWayIds)
+                        var mult = edgeMultiplier(map.edgeClass[e], map.edgeWayId[e], avoidedWayIds, edgeSpeeds)
                         if (isWrong) mult *= 14.0f
                         var turnPen = 0f
                         if (prevBearing >= 0f && !map.edgeIsRoundabout[e]) {
@@ -557,8 +569,14 @@ object HurghadaRouter {
         return 0.98f * GeoMath.fastDistanceMeters(map.nodeLat[node], map.nodeLon[node], goalLat, goalLon)
     }
 
-    private fun edgeMultiplier(roadClass: Byte, wayId: Long, avoidedWayIds: Set<Long>): Float {
-        var m = when (roadClass.toInt()) {
+    private fun edgeMultiplier(
+        roadClass: Byte,
+        wayId: Long,
+        avoidedWayIds: Set<Long>,
+        edgeSpeeds: Map<Long, Float> = emptyMap()
+    ): Float {
+        val rc = roadClass.toInt()
+        var m = when (rc) {
             1 -> 1.00f
             2 -> 1.02f
             3 -> 1.05f
@@ -567,7 +585,122 @@ object HurghadaRouter {
         }
         if (avoidedWayIds.contains(wayId)) {
             m *= 25.0f
+        } else {
+            val learnedSpd = edgeSpeeds[wayId]
+            if (learnedSpd != null && learnedSpd > 1f) {
+                val nominal = when (rc) {
+                    1 -> 44f
+                    2 -> 36f
+                    3 -> 28f
+                    4 -> 22f
+                    else -> 14f
+                }
+                val ratio = (nominal / learnedSpd.coerceIn(7f, 65f)).coerceIn(0.84f, 1.50f)
+                m *= ratio
+            }
         }
         return m
+    }
+
+    /**
+     * Evaluates confirmed personal shortcuts whose start/end fall near the base route.
+     * If a shortcut matches the current time bucket and genuinely shortens the trip (>= 35m),
+     * splices it right into the active route polyline.
+     */
+    private fun maybeApplyShortcutBypass(
+        map: HurghadaMapData,
+        base: NavRoute,
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        destinationName: String,
+        avoidedWayIds: Set<Long>,
+        startBearing: Float,
+        hasReliableHeading: Boolean,
+        edgeSpeeds: Map<Long, Float>,
+        shortcuts: List<CustomShortcut>,
+        timeBucket: Int
+    ): NavRoute {
+        if (base.points.size < 3 || base.totalDistanceM < 250f) return base
+        val bucketBit = if (timeBucket in 0..3) (1 shl timeBucket) else 0b1111
+        var bestRoute = base
+
+        for (sc in shortcuts) {
+            if (!sc.confirmed || sc.points.size < 2) continue
+            if (timeBucket in 0..3 && (sc.timeBucketMask and bucketBit) == 0) continue
+
+            val sStart = sc.points.first()
+            val sEnd = sc.points.last()
+            val (idxA, distA) = nearestPointOnRoute(base.points, sStart)
+            val (idxB, distB) = nearestPointOnRoute(base.points, sEnd)
+            if (distA > 65f || distB > 65f || idxA == idxB) continue
+
+            val forward = idxA < idxB
+            val enterIdx = if (forward) idxA else idxB
+            val exitIdx = if (forward) idxB else idxA
+            val scPts = if (forward) sc.points else sc.points.asReversed()
+            val scLenM = if (sc.distanceM > 1f) sc.distanceM else computePolyLen(scPts)
+            val replacedDistM = base.pointCumDist[exitIdx] - base.pointCumDist[enterIdx]
+            if (scLenM + 35f >= replacedDistM) continue
+
+            val merged = ArrayList<LatLon>(base.points.size + scPts.size)
+            for (i in 0..enterIdx) merged.add(base.points[i])
+            for (p in scPts) merged.add(p)
+            for (i in exitIdx until base.points.size) merged.add(base.points[i])
+
+            val cum = FloatArray(merged.size)
+            for (i in 1 until merged.size) {
+                cum[i] = cum[i - 1] + GeoMath.fastDistanceMeters(
+                    merged[i - 1].lat, merged[i - 1].lon, merged[i].lat, merged[i].lon
+                )
+            }
+            val total = cum.lastOrNull() ?: continue
+            if (total + 30f < bestRoute.totalDistanceM) {
+                val estMin = (total / 533f).roundToInt().coerceAtLeast(1)
+                val updatedManeuvers = base.maneuvers.toMutableList()
+                val scDistFromStart = cum[enterIdx]
+                updatedManeuvers.add(
+                    RouteManeuver(
+                        nodeIdx = -1,
+                        lat = scPts.first().lat,
+                        lon = scPts.first().lon,
+                        turnType = TurnType.STRAIGHT,
+                        streetName = "اختصارك: ${sc.name}",
+                        distanceFromStartM = scDistFromStart
+                    )
+                )
+                updatedManeuvers.sortBy { it.distanceFromStartM }
+                bestRoute = bestRoute.copy(
+                    points = merged,
+                    pointCumDist = cum,
+                    totalDistanceM = total,
+                    estimatedMinutes = estMin,
+                    maneuvers = updatedManeuvers
+                )
+            }
+        }
+        return bestRoute
+    }
+
+    private fun nearestPointOnRoute(points: List<LatLon>, target: LatLon): Pair<Int, Float> {
+        var bestIdx = 0
+        var bestD = Float.MAX_VALUE
+        for (i in points.indices) {
+            val d = GeoMath.fastDistanceMeters(points[i].lat, points[i].lon, target.lat, target.lon)
+            if (d < bestD) {
+                bestD = d
+                bestIdx = i
+            }
+        }
+        return bestIdx to bestD
+    }
+
+    private fun computePolyLen(pts: List<LatLon>): Float {
+        var sum = 0f
+        for (i in 1 until pts.size) {
+            sum += GeoMath.fastDistanceMeters(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon)
+        }
+        return sum
     }
 }
